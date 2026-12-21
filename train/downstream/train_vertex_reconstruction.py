@@ -5,22 +5,22 @@ PureVertexHead (--vertex_method pure) and HybridVertexHead's learnable parts aft
 or both in a run (the backbone runs once). Evaluate with eval_vertex_reconstruction.py (--pure_checkpoint,
 --vertex_checkpoint). Artifacts per method: {config}_nerf_vertex_{method}_d{N}_{run}_seed{seed}, method pure or hybrid.
 """
-import os
-import sys
-
 import argparse
 import gc
+import os
 import random
-import numpy as np
+import sys
 
+import numpy as np
 import torch
 
 # ensure fm4npp modules can be found
 sys.path.append('../..')
 
 
-from fm4npp.utils import YParams
 from vertex_reconstruction_trainer import DownstreamTrainer
+
+from fm4npp.utils import YParams
 
 DEFAULT_YAML = "../../scripts/configs/mamba_tracking.yaml"
 DEFAULT_CONFIG = "mamba_5m_downstream"

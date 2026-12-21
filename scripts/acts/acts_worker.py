@@ -21,9 +21,8 @@ import os
 import struct
 import sys
 
-import numpy as np
-
 import acts
+import numpy as np
 
 
 def build_field(bz_tesla, field_map, field_map_kind):

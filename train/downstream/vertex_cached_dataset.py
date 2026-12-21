@@ -4,9 +4,8 @@ training: each cached event with its truth reg from the live dataset.
 """
 import torch
 import torch.nn.functional as F
+from cached_dataset import CachedCollator, CachedFeatureDataset
 from torch.utils.data import Dataset
-
-from cached_dataset import CachedFeatureDataset, CachedCollator
 
 
 class CachedVertexDataset(Dataset):

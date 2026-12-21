@@ -81,3 +81,6 @@ scripts/configs/sphenix_*.yaml
 scripts/acts/detectors/*/field_*.txt
 # ACTS images (scripts/acts/build_images.sh)
 scripts/acts/*.sif
+
+# evaluation outputs (kept outside the repo)
+results/

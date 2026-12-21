@@ -6,7 +6,7 @@ acts.py runs the ACTS worker; helix_tools.py holds the units, shared helix geome
 """
 from .acts import ACTS_TIMING
 from .helix_tools import MM_PER_CM
-from .tracks import assign_hits
 from .hybridvertexhead import HybridVertexHead
+from .tracks import assign_hits
 
 __all__ = ["ACTS_TIMING", "MM_PER_CM", "HybridVertexHead", "assign_hits"]

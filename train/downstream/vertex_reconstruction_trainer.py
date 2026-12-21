@@ -8,41 +8,49 @@ scoring. Per-point CSV: track finding's columns (vtx_*: truth production vertex)
 and test_* truth columns.
 """
 
-import numpy as np
 import copy
-import json
-import os, sys, time
+import gc
 import inspect
-import torch
-
-import torch.nn.init as init
-import gc, torch.distributed as dist
-from contextlib import nullcontext
+import json
+import math
+import os
+import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 
+import numpy as np
+import torch
+import torch.distributed as dist
+import torch.nn.init as init
+from cosine_annealing_warmup import (
+    CosineAnnealingWarmupRestarts,  # pip install 'git+https://github.com/katsura-jp/pytorch-cosine-annealing-with-warmup'
+)
 from torch.nn.parallel import DistributedDataParallel
-
-from tqdm import tqdm 
-from cosine_annealing_warmup import CosineAnnealingWarmupRestarts # pip install 'git+https://github.com/katsura-jp/pytorch-cosine-annealing-with-warmup'
+from tqdm import tqdm
 
 sys.path.append('../..')
 
-from fm4npp.utils import *
-from fm4npp.datasets.dataset import *
-from fm4npp.models.mambagpt import MambaGPT, Mamba1GPT
-from fm4npp.models.longformer_gpt import LongformerGPT
-from fm4npp.models.linformer_gpt import LinformerGPT
-
-
-from trackinghead import *
 import csv
 
 import vertexing
+from downstream_util import get_vertex_label
+from loss import (
+    VertexHungarianMatcher,
+    assign_points_to_masks,
+    compute_vertex_metrics,
+    compute_vertex_set_loss,
+    vertex_reg_loss,
+)
+from trackinghead import *
 from vertexing import HybridVertexHead
 from vertexing.purevertexhead import PureVertexHead, PureVertexing
-from downstream_util import get_vertex_label
-from loss import (compute_vertex_metrics, assign_points_to_masks, VertexHungarianMatcher,
-                  compute_vertex_set_loss, vertex_reg_loss)
+
+from fm4npp.datasets.dataset import *
+from fm4npp.models.linformer_gpt import LinformerGPT
+from fm4npp.models.longformer_gpt import LongformerGPT
+from fm4npp.models.mambagpt import Mamba1GPT, MambaGPT
+from fm4npp.utils import *
 
 PAD_VALUE = -100
 
@@ -298,7 +306,7 @@ class DownstreamTrainer():
                     elif "bias" in name:
                         init.zeros_(param)
 
-                print(f"✅ Mamba v2 Model Initialized")
+                print("✅ Mamba v2 Model Initialized")
                 
         Nu = self.params.embed_dim
         Nx = getattr(self.params, 'd_state', 16)
@@ -416,7 +424,9 @@ class DownstreamTrainer():
         state = getattr(self, "train_state", {}).get(method, {})
         checkpoint = {"epoch": epoch, "model_state_dict": self._trained_head(method).state_dict(),
                       "best_loss": state.get("best_loss"), "best_pv": state.get("best_pv"),
-                      "stagnation": state.get("stagnation", 0), "current_loss": loss, "is_best": is_best,
+                      "stagnation": state.get("stagnation", 0), "anneal_step": state.get("anneal_step"),
+                      "anneal_from": state.get("anneal_from"), "stopped": state.get("stopped", False),
+                      "current_loss": loss, "is_best": is_best,
                       "vertex_method": method, "params": vars(self.params)}
         for key in ("optimizer", "scheduler"):
             if key in state:
@@ -439,9 +449,13 @@ class DownstreamTrainer():
             for key in ("optimizer", "scheduler"):
                 if key + "_state_dict" in checkpoint:
                     state[key].load_state_dict(checkpoint[key + "_state_dict"])
+            # anneal_step, anneal_from, stopped: absent from checkpoints older than the anneal (2026-12-08); such a
+            # checkpoint resumes as not stopped and, with its stagnation at patience, starts annealing after one epoch
             state.update(epoch=checkpoint.get("epoch", 0) + 1, stagnation=checkpoint.get("stagnation", 0),
                          best_loss=checkpoint.get("best_loss") or float("inf"),
-                         best_pv=checkpoint.get("best_pv") or float("inf"))
+                         best_pv=checkpoint.get("best_pv") or float("inf"),
+                         anneal_step=checkpoint.get("anneal_step"), anneal_from=checkpoint.get("anneal_from"),
+                         stopped=checkpoint.get("stopped", False))
         if self.log_to_screen:
             print(f"Loaded {method} checkpoint from epoch {checkpoint.get('epoch', 'unknown')}")
 
@@ -473,6 +487,10 @@ class DownstreamTrainer():
     PURE_POSITION_BETA = 0.5    # compute_vertex_set_loss's position_beta; setting pure_vertex_position_beta
     # lowest validation PV rate at which an epoch can be the best-PV checkpoint; settings <prefix>min_pv_rate
     MIN_PV_RATE = {"pure": 0.9, "hybrid": 0.85}
+    # what a method's early stopping and <name>_checkpoint.pth select on (setting <prefix>select_on): 'loss' (the
+    # validation loss) or 'pv' (the validation PV median at a PV rate of at least min_pv_rate). hybrid: 'pv', as its
+    # training loss cannot see missed PVs while its validation loss is dominated by their penalty.
+    SELECT_ON = {"pure": "loss", "hybrid": "pv"}
     # cm: hybrid's validation loss of an event with a true PV and no fitted one (the per-coordinate L1 of a
     # no-information guess); setting vertex_train_missed_pv_penalty_cm
     HYBRID_MISSED_PV_PENALTY_CM = 1.8
@@ -524,7 +542,7 @@ class DownstreamTrainer():
         sets pure_combine_weights (params pure_vertex_combine_weights): the head then takes one feature
         layer and live features are combined the same way.
         """
-        from vertex_cached_dataset import CachedVertexDataset, CachedVertexCollator
+        from vertex_cached_dataset import CachedVertexCollator, CachedVertexDataset
         dataset = CachedVertexDataset(cache_dir, live)
         cache = dataset.cache
         if cache.meta["checkpoint"] != os.path.basename(self.params.pretrained_ckpt) or cache.embed_dim != self.params.embed_dim:
@@ -621,11 +639,15 @@ class DownstreamTrainer():
 
         Writes to params.checkpoint_dir, per method (<name>: log_file_name with {method} filled in, without its
         extension): the log (per epoch the losses, the PV residual medians, the validation loss terms),
-        <name>_checkpoint.pth at the best validation loss, <name>_best_pv_checkpoint.pth at the best validation PV
+        <name>_checkpoint.pth at the best of the selection metric (<prefix>select_on, default SELECT_ON: pure the
+        validation loss, hybrid the PV median), <name>_best_pv_checkpoint.pth at the best validation PV
         residual median among the epochs with a validation PV rate of at least <prefix>min_pv_rate (default
-        MIN_PV_RATE) and <name>_last_checkpoint.pth after every epoch. A method stops after <prefix>patience
-        epochs (default 15) without a better validation loss (by <prefix>min_delta, default 1e-4), once past
-        <prefix>early_stop_warmup epochs (default 60); the others go on.
+        MIN_PV_RATE) and <name>_last_checkpoint.pth after every epoch. After <prefix>patience epochs (default 15)
+        without a better selection metric (by <prefix>min_delta, default 1e-4), counted once past
+        <prefix>early_stop_warmup epochs (default 60), a method's learning rate is annealed from where the cosine
+        left it to its min_lr over <prefix>anneal_epochs epochs (default 20; 0: stop at once), and the method stops
+        after them (_end_of_epoch); the others go on. Hybrid's logged training loss is, as its validation loss, per
+        event with a true PV, with the missed-PV penalty; its gradient is the mean L1 over the fitted events.
 
         Args:
             pretrain: backbone features (must be True).
@@ -696,10 +718,17 @@ class DownstreamTrainer():
                 "parameters": parameters, "optimizer": optimizer, "scheduler": CosineAnnealingWarmupRestarts(
                     optimizer, max_lr=max_lr, min_lr=min_lr, warmup_steps=self.params.warmup_steps,
                     first_cycle_steps=int(getattr(self.params, "first_cycle_steps", None) or self.params.max_epochs)),
-                "epoch": 0, "best_loss": float("inf"), "best_pv": float("inf"), "stagnation": 0}
+                "epoch": 0, "best_loss": float("inf"), "best_pv": float("inf"), "stagnation": 0,
+                "anneal_step": None, "anneal_from": None, "stopped": False,
+                "settings": {"select_on": get(m, "select_on", self.SELECT_ON[m]), "patience": get(m, "patience", 15),
+                             "min_delta": get(m, "min_delta", 1e-4),
+                             "early_stop_warmup": get(m, "early_stop_warmup", 60),
+                             "anneal_epochs": get(m, "anneal_epochs", 20), "min_lr": min_lr,
+                             "min_pv_rate": get(m, "min_pv_rate", self.MIN_PV_RATE[m])}}
+            if self.train_state[m]["settings"]["select_on"] not in ("loss", "pv"):
+                raise ValueError(f"{prefix[m]}select_on must be 'loss' or 'pv'")
             if train_from_checkpoint:
                 self.load_checkpoint(resume[m], inference=False, method=m)
-            self.train_state[m]["stopped"] = self.train_state[m]["stagnation"] >= get(m, "patience", 15)
 
         os.makedirs(self.params.checkpoint_dir, exist_ok=True)
         log_paths = {m: os.path.join(self.params.checkpoint_dir, names[m]) for m in methods}
@@ -717,7 +746,7 @@ class DownstreamTrainer():
                 break
             self.epoch, start = epoch, time.time()
             self.down_results = {m: {"train": [], "train_residual": [], "val": [], "val_residual": [], "val_events": 0,
-                                     "val_true": 0, "steps": 0, "skipped": 0, **{term: [] for term in terms[m]}}
+                                     "val_true": 0, "train_true": 0, "steps": 0, "skipped": 0, **{term: [] for term in terms[m]}}
                                  for m in self.active_methods}
             self.downstream_end_to_end_one_epoch(pretrain=pretrain)
             val_losses = self.validate_end_to_end_one_epoch(pretrain=pretrain)
@@ -725,7 +754,7 @@ class DownstreamTrainer():
                 results, state, val_loss = self.down_results[m], self.train_state[m], val_losses[m]
                 median = lambda key: (lambda r: r.median().item() if len(r) else float("nan"))(  # noqa: E731
                     torch.cat(results[key]))
-                row = [self._mean(results["train"]), val_loss, median("train_residual"), median("val_residual"),
+                row = [self._epoch_loss(m, results, "train"), val_loss, median("train_residual"), median("val_residual"),
                        sum(map(len, results["val_residual"])) / max(results["val_events"], 1)
                        ] + [self._mean(results[term]) for term in terms[m]] + [time.time() - start]
                 with open(log_paths[m], "a") as f:
@@ -738,23 +767,72 @@ class DownstreamTrainer():
                           f"  PV residual median (cm): train {row[2]:.4f} | val {row[3]:.4f} (PV found: {row[4]:.3f})\n  "
                           + " | ".join(f"{term}: {v:.6f}" for term, v in zip(terms[m], row[5:])) + "\n" + "-" * 80)
                 # bests, early-stopping count and schedule first: every checkpoint then holds the next epoch's state
-                new_pv = row[3] < state["best_pv"] and row[4] >= get(m, "min_pv_rate", self.MIN_PV_RATE[m])
-                new_loss = val_loss < state["best_loss"] - get(m, "min_delta", 1e-4)
-                if new_pv:
-                    state["best_pv"] = row[3]
-                if new_loss:
-                    state["best_loss"], state["stagnation"] = val_loss, 0
-                elif epoch >= get(m, "early_stop_warmup", 60):
-                    state["stagnation"] += 1
-                state["scheduler"].step()
+                new_loss, new_pv, selected, stop = self._end_of_epoch(state, epoch, val_loss, row[3], row[4])
                 if new_pv:
                     self._save_checkpoint(stems[m] + "_best_pv_checkpoint.pth", epoch, True, val_loss, m)
-                if new_loss:
+                if selected:
                     self._save_checkpoint(stems[m] + "_checkpoint.pth", epoch, True, val_loss, m)
                 self._save_checkpoint(stems[m] + "_last_checkpoint.pth", epoch, False, val_loss, m)   # to resume from
-                if not new_loss and state["stagnation"] >= get(m, "patience", 15):
-                    print(f"[{m}] Early stopping at epoch {epoch}: best validation loss {state['best_loss']:.4f}")
-                    state["stopped"] = True
+                if stop:
+                    best = (f"validation PV median {state['best_pv']:.4f} cm" if state["settings"]["select_on"] == "pv"
+                            else f"validation loss {state['best_loss']:.4f}")
+                    print(f"[{m}] Stopping at epoch {epoch} (annealed to min_lr): best {best}")
+                elif state["anneal_step"] == 1:
+                    print(f"[{m}] No better {state['settings']['select_on']} for {state['settings']['patience']} "
+                          f"epochs: annealing the learning rate to {state['settings']['min_lr']:g} over "
+                          f"{state['settings']['anneal_epochs']} epochs")
+
+    @staticmethod
+    def _anneal_lr(state):
+        """Set the optimizer's learning rates for anneal step state["anneal_step"] (1..anneal_epochs): a cosine
+        from anneal_from (the rates when the anneal began) down to min_lr, reached at the last step."""
+        settings, k = state["settings"], state["anneal_step"]
+        f = (1 + math.cos(math.pi * k / settings["anneal_epochs"])) / 2
+        for group, start in zip(state["optimizer"].param_groups, state["anneal_from"]):
+            group["lr"] = settings["min_lr"] + (start - settings["min_lr"]) * f
+
+    def _end_of_epoch(self, state, epoch, val_loss, val_pv_median, val_pv_rate):
+        """
+        A method's bests, early-stopping count and learning rate after an epoch (train_state[m] state, its
+        settings); returns (new best loss, new best PV median, new best of the selection metric, stop).
+
+        The selection metric (setting select_on): 'loss', the validation loss, or 'pv', the validation PV median
+        among the epochs with a PV rate of at least min_pv_rate. After patience epochs without a better one (counted
+        from early_stop_warmup) the method does not stop at once: the learning rate goes from where the cosine
+        schedule left it down to min_lr over anneal_epochs epochs (_anneal_lr), and the method stops after the
+        last of them (at once with anneal_epochs 0). Sets state["stopped"].
+        """
+        settings = state["settings"]
+        pv_delta = settings["min_delta"] if settings["select_on"] == "pv" else 0.0
+        new_pv = val_pv_median < state["best_pv"] - pv_delta and val_pv_rate >= settings["min_pv_rate"]
+        new_loss = val_loss < state["best_loss"] - settings["min_delta"]
+        if new_pv:
+            state["best_pv"] = val_pv_median
+        if new_loss:
+            state["best_loss"] = val_loss
+        selected = new_pv if settings["select_on"] == "pv" else new_loss
+        if selected:
+            state["stagnation"] = 0
+        elif epoch >= settings["early_stop_warmup"]:
+            state["stagnation"] += 1
+        stop = False
+        if state["anneal_step"] is not None:                 # annealing: one step per epoch, then stop
+            if state["anneal_step"] >= settings["anneal_epochs"]:
+                stop = True
+            else:
+                state["anneal_step"] += 1
+                self._anneal_lr(state)
+        elif state["stagnation"] >= settings["patience"]:
+            if settings["anneal_epochs"] > 0:
+                state["anneal_from"] = [group["lr"] for group in state["optimizer"].param_groups]
+                state["anneal_step"] = 1
+                self._anneal_lr(state)
+            else:
+                stop = True
+        else:
+            state["scheduler"].step()
+        state["stopped"] = stop
+        return new_loss, new_pv, selected, stop
 
     def downstream_end_to_end_one_epoch(self, pretrain=False):
         """One epoch over the training set: each of active_methods' heads optimised, the backbone (and track head)
@@ -762,9 +840,10 @@ class DownstreamTrainer():
         self.model.eval()
         if "pure" in self.active_methods:
             self.pure_vertex.train()
+        penalty = self._missed_pv_penalty()
         for batch in tqdm(self.train_data_loader, disable=not self.log_to_screen):
-            for m, (loss, _, residual, _) in self._batch_losses(batch, self.active_methods,
-                                                             cached=self.train_cached).items():
+            for m, (loss, _, residual, n_true) in self._batch_losses(batch, self.active_methods,
+                                                                  cached=self.train_cached).items():
                 state, results = self.train_state[m], self.down_results[m]
                 if loss.requires_grad:
                     state["optimizer"].zero_grad(set_to_none=True)
@@ -775,7 +854,12 @@ class DownstreamTrainer():
                         results["steps"] += 1
                     else:
                         results["skipped"] += 1
-                if self._has_loss(m, residual):
+                if m == "hybrid":
+                    # logged as validation's: the sum over the events with a true PV (the penalty for a missed one);
+                    # the gradient is still the mean L1 over the fitted ones
+                    results["train"].append(loss.item() * len(residual) + penalty * (n_true - len(residual)))
+                    results["train_true"] += n_true
+                elif self._has_loss(m, residual):
                     results["train"].append(loss.item())
                 results["train_residual"].append(residual)
         for m in self.active_methods:
@@ -793,8 +877,7 @@ class DownstreamTrainer():
         if "pure" in self.active_methods:
             self.pure_vertex.eval()
         max_events, n_events = getattr(self.params, "pure_vertex_val_events", None), 0
-        penalty = getattr(self.params, "vertex_train_missed_pv_penalty_cm", None)
-        penalty = self.HYBRID_MISSED_PV_PENALTY_CM if penalty is None else penalty
+        penalty = self._missed_pv_penalty()
         for batch in tqdm(self.val_data_loader, disable=not self.log_to_screen):
             for m, (loss, terms, residual, n_true) in self._batch_losses(batch, self.active_methods, aux=False,
                                                                          cached=self.val_cached).items():
@@ -811,8 +894,21 @@ class DownstreamTrainer():
             n_events += batch[0].size(0)
             if max_events and n_events >= max_events:
                 break
-        return {m: (lambda r: (sum(r["val"]) / r["val_true"] if r["val_true"] else float("nan")) if m == "hybrid"
-                    else self._mean(r["val"]))(self.down_results[m]) for m in self.active_methods}
+        return {m: self._epoch_loss(m, self.down_results[m], "val") for m in self.active_methods}
+
+    def _missed_pv_penalty(self):
+        """cm: hybrid's loss of an event with a true PV and no fitted one (vertex_train_missed_pv_penalty_cm,
+        default HYBRID_MISSED_PV_PENALTY_CM)."""
+        penalty = getattr(self.params, "vertex_train_missed_pv_penalty_cm", None)
+        return self.HYBRID_MISSED_PV_PENALTY_CM if penalty is None else penalty
+
+    def _epoch_loss(self, method, results, split):
+        """A split's ('train' or 'val') epoch loss: hybrid's sum over its events with a true PV / their number,
+        the others' mean over the batches."""
+        if method != "hybrid":
+            return self._mean(results[split])
+        n_true = results[split + "_true"]
+        return sum(results[split]) / n_true if n_true else float("nan")
 
     @staticmethod
     def _has_loss(method, residual):

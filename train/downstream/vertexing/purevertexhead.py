@@ -5,10 +5,10 @@ Shapes: B events, N hits, V vertex slots, L backbone feature layers, D feature w
 """
 import torch
 import torch.nn as nn
+from trackinghead import FFNBlock, RefinementLayer
 
 from fm4npp.models.embed import EmbedderAdd
 from fm4npp.models.rmsnorm import RMSNorm
-from trackinghead import FFNBlock, RefinementLayer
 
 from .tracks import TPC_NORMALIZATION, _unnormalize_hits
 

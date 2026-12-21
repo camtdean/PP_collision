@@ -16,16 +16,16 @@ data/<name>_per_point_data.csv, logs/<name>.log (parameters, metrics) and metric
 settings, metrics).
 --no_output writes nothing.
 """
+import argparse
 import os
 import sys
-import argparse
-
 
 # make sure the FM4NPP modules can be imported
 sys.path.append('../..')
 
-from fm4npp.utils import YParams
 from vertex_reconstruction_trainer import DownstreamTrainer
+
+from fm4npp.utils import YParams
 
 DEFAULT_YAML = "../../scripts/configs/mamba_tracking.yaml"
 DEFAULT_CONFIG = "mamba_5m_downstream"
