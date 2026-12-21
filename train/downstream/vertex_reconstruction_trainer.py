@@ -42,15 +42,15 @@ from loss import (
     compute_vertex_set_loss,
     vertex_reg_loss,
 )
-from trackinghead import *
+from trackinghead import MambaAttentionHead
 from vertexing import HybridVertexHead
 from vertexing.purevertexhead import PureVertexHead, PureVertexing
 
-from fm4npp.datasets.dataset import *
+from fm4npp.datasets.dataset import get_data_loader
 from fm4npp.models.linformer_gpt import LinformerGPT
 from fm4npp.models.longformer_gpt import LongformerGPT
 from fm4npp.models.mambagpt import Mamba1GPT, MambaGPT
-from fm4npp.utils import *
+from fm4npp.utils import count_parameters
 
 PAD_VALUE = -100
 
@@ -755,7 +755,7 @@ class DownstreamTrainer():
             for m in self.active_methods:
                 results, state, val_loss = self.down_results[m], self.train_state[m], val_losses[m]
                 median = lambda key: (lambda r: r.median().item() if len(r) else float("nan"))(  # noqa: E731
-                    torch.cat(results[key]))
+                    torch.cat(results[key]))  # noqa: B023 (called within this iteration)
                 row = [self._epoch_loss(m, results, "train"), val_loss, median("train_residual"), median("val_residual"),
                        sum(map(len, results["val_residual"])) / max(results["val_events"], 1)
                        ] + [self._mean(results[term]) for term in terms[m]] + [time.time() - start]
@@ -1234,7 +1234,7 @@ class DownstreamTrainer():
                 # the fallback PVs (found with a looser preselection): their share of the valid fits and both
                 # groups' rmse
                 fallback, error = counts[:, 3].bool(), (vertex - tgt).double().norm(dim=-1)
-                rmse = lambda sel: error[sel].pow(2).mean().sqrt().item() if sel.any() else float("nan")  # noqa: E731
+                rmse = lambda sel: error[sel].pow(2).mean().sqrt().item() if sel.any() else float("nan")  # noqa: E731, B023
                 metrics.update(pv_fallback_rate=fallback[ok].double().mean().item() if ok.any() else float("nan"),
                                rmse_3d_finder=rmse(ok & ~fallback), rmse_3d_fallback=rmse(ok & fallback))
                 if self.vertex_head.tracks.use_acts:
