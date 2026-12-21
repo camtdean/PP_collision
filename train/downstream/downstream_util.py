@@ -91,7 +91,7 @@ def get_vertex_label(reg, valid_tracks, particle_id, tolerance_cm=1e-3, min_part
         reg: (B, N, 8) per-hit truth (the particle's production vertex vtx_x, vtx_y, vtx_z in columns 3-5, cm).
         valid_tracks: (B, N) bool, the hits that count (e.g. real hits of particles starting near the beam line).
         particle_id: (B, N) each hit's truth particle (seg_target; < 0: Geant secondary).
-        tolerance_cm: origins closer than this are one vertex; min_particles: particles making a primary vertex.
+        tolerance_cm: origins linked by steps shorter than this are one vertex; min_particles: particles making a primary vertex.
 
     Returns:
         vertex_target (B, 3) the PV (0 without valid hits); vertex_valid (B,) the event has a valid hit;
@@ -114,8 +114,11 @@ def get_vertex_label(reg, valid_tracks, particle_id, tolerance_cm=1e-3, min_part
         unique_ids, inverse = torch.unique(ids, return_inverse=True)
         first = torch.full((len(unique_ids),), len(hits), device=device).scatter_reduce(0, inverse, position, "amin")
         origins = reg[b, hits[first], 3:6]
-        _, cluster, size = torch.unique(torch.round(origins / tolerance_cm), dim=0, return_inverse=True,
-                                        return_counts=True)
+        # clusters: origins linked by steps under tolerance_cm, each labelled by its lowest member
+        near, label = torch.cdist(origins, origins) < tolerance_cm, torch.arange(len(origins), device=device)
+        while not torch.equal(label, new := torch.where(near, label, len(origins)).amin(dim=-1)):
+            label = new
+        _, cluster, size = torch.unique(label, return_inverse=True, return_counts=True)
         # primary vertices: >= min_particles primary particles, most first (ties: the stored order)
         primary = unique_ids >= 0
         n_primary = torch.zeros_like(size).scatter_add(0, cluster, primary.long())

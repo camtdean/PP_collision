@@ -452,8 +452,8 @@ class DownstreamTrainer():
             # anneal_step, anneal_from, stopped: absent from checkpoints older than the anneal (2026-12-08); such a
             # checkpoint resumes as not stopped and, with its stagnation at patience, starts annealing after one epoch
             state.update(epoch=checkpoint.get("epoch", 0) + 1, stagnation=checkpoint.get("stagnation", 0),
-                         best_loss=checkpoint.get("best_loss") or float("inf"),
-                         best_pv=checkpoint.get("best_pv") or float("inf"),
+                         best_loss=float("inf") if checkpoint.get("best_loss") is None else checkpoint["best_loss"],
+                         best_pv=float("inf") if checkpoint.get("best_pv") is None else checkpoint["best_pv"],
                          anneal_step=checkpoint.get("anneal_step"), anneal_from=checkpoint.get("anneal_from"),
                          stopped=checkpoint.get("stopped", False))
         if self.log_to_screen:
@@ -568,7 +568,7 @@ class DownstreamTrainer():
         Returns {method: (loss, terms, residual, n_true)}: the loss, its terms as floats, the PV residual (cm) of
         the events with a reconstructed and a truth PV, and the number of events with a truth PV.
             pure: PURE_LOSS_WEIGHTS over compute_vertex_set_loss's terms (with aux the same on each of the
-                head's aux outputs added; terms: the final output's).
+                head's aux outputs added; terms: the final output's); the truth PV: a primary vertex (no fallback).
             hybrid: the frozen track head, then HybridVertexHead; vertex_reg_loss (L1, cm) of the PV over those events
                 (terms: loss_l1); without one the loss carries no gradient.
         """
@@ -603,10 +603,12 @@ class DownstreamTrainer():
                     targets, mask, self.matcher, position_beta=self.position_beta)
                 loss = loss + sum(weight * losses[term] for term, weight in self.loss_weights.items())
                 terms = terms or {term: losses[term].item() for term in self.loss_weights}
-            ok = outputs["fit_is_valid"] & truth["vertex_valid"]
+            # scored on the events with a primary vertex (the head's targets; no fallback PV)
+            has_pv = truth["n_primary_vertices"] > 0
+            ok = outputs["fit_is_valid"] & has_pv
             results["pure"] = (loss, terms,
                                   (outputs["vertex_estimate"] - truth["vertex_target"])[ok].norm(dim=-1).detach().cpu(),
-                                  n_true)
+                                  int(has_pv.sum()))
         if "hybrid" in methods:
             with torch.no_grad():
                 out = self.down_model(grouped, self._layer_features(pre_embed), pretrain=True, padding_mask=mask)

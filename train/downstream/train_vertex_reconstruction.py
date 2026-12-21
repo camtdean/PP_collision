@@ -131,13 +131,14 @@ def main():
             run = yaml.safe_load(f) or {}
         base = os.path.dirname(os.path.abspath(run_config))
         # each value converted as the command line would be (e.g. run_num: 2 -> "2")
-        types = {a.dest: a.type for a in parser._actions if a.type is not None}
+        types = {a.dest: a.type for a in parser._actions}
         parser.set_defaults(**{
             k: os.path.join(base, os.path.expanduser(v)) if k in path_keys and isinstance(v, str)
-            else types[k](v) if k in types and v is not None else v
+            else types[k](v) if types[k] is not None and v is not None else v
             for k, v in run.items() if k in types and k not in ("eventnumber", "run_num", "vertex_method")})
         # the eval's track head: its checkpoint, else the one its name parts give (as eval_vertex_reconstruction.py)
-        if run.get("checkpoint") or (run.get("checkpoint_dir") and run.get("track_config")):
+        if not run.get("track_checkpoint") and (run.get("checkpoint") or (run.get("checkpoint_dir")
+                                                                       and run.get("track_config"))):
             parser.set_defaults(track_checkpoint=os.path.join(base, os.path.expanduser(
                 run.get("checkpoint") or os.path.join(
                     run["checkpoint_dir"],
