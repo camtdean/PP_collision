@@ -50,8 +50,9 @@ def main():
         columns[c] = columns[c] * length
     axes = {c: regular_axis(columns[c], c) for c in coords}
     n_grid = int(np.prod([len(a) for a in axes.values()]))
-    if n_grid != len(columns[coords[0]]):
-        raise ValueError(f"not a full grid: {len(columns[coords[0]])} points, {n_grid} grid points "
+    n_unique = len(np.unique(np.stack([columns[c] for c in coords], axis=-1), axis=0))
+    if n_grid != len(columns[coords[0]]) or n_unique != n_grid:
+        raise ValueError(f"not a full grid: {len(columns[coords[0]])} points ({n_unique} distinct), {n_grid} grid points "
                          f"({' x '.join(str(len(a)) for a in axes.values())}); ACTS needs every grid point")
     order = np.lexsort([columns[c] for c in reversed(coords)])           # lexsort: last key slowest
     table = np.stack([columns[k][order] * (field if k.startswith("b") else 1.0) for k in names], -1)

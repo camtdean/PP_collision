@@ -211,7 +211,7 @@ def table_row(label, residual):
     if not len(residual):
         return f"{label} {0:6d}"
     err, bias = np.linalg.norm(residual, axis=1), np.median(residual, axis=0)
-    sigma = np.std(np.abs(residual - bias), axis=1)
+    sigma = np.std(residual, axis=0)
     return (f"{label} {len(err):6d} " + " ".join(f"{np.percentile(err, q):7.4f}" for q in (50, 68, 90))
             + f" {(err < 1.0).mean():6.1%} " + " ".join(f"{v:7.4f}" for v in (*bias, *sigma)))
 
@@ -252,6 +252,7 @@ def sv_counts(ax, tracks, n_found, n_true, n_findable, n_matched):
     edges = np.arange(-0.5, max_sv + 1.5, 1)
     ax.set_xlim(-0.5, max_sv + 0.5)
     ax.set_xticks(np.arange(max_sv + 1))
+    ax.hist(n_true, bins=edges, label=f"true SVs ({n_true.sum()})", histtype="step", lw=1.2, color="black")
     ax.hist(n_findable, bins=edges, label=f"true SVs, findable: >= 2 candidate tracks ({n_findable.sum()})",
             **STYLE["truth"])
     ax.hist(n_found, bins=edges, label=f"{SV_ALL} ({n_found.sum()})", **STYLE[SV_ALL])
@@ -347,7 +348,7 @@ def main():
 
     print(f"\n{'tracks':7s} {'vertexing':24s} {'events':>6s} {'median':>7s} {'68%':>7s} {'90%':>7s} {'<1cm':>6s} "
           f"{'bias x':>7s} {'bias y':>7s} {'bias z':>7s} {'sig x':>7s} {'sig y':>7s} {'sig z':>7s}   (PV residual "
-          "reco - true, cm: 3D error quantiles; bias = median, sig = 1.4826 MAD)", *table, sep="\n")
+          "reco - true, cm: 3D error quantiles; bias = median, sig = standard deviation)", *table, sep="\n")
     print()
     for tracks, (n, t, f, m, r, mr, found, found_findable) in sv.items():
         median = lambda v: np.median(np.linalg.norm(v, axis=1)) if len(v) else float("nan")  # noqa: E731

@@ -186,10 +186,16 @@ int SpacepointDumper::End(PHCompositeNode * /*topNode*/)
   if (m_file)
   {
     m_file->cd();
-    m_tree->Write();
+    // a failed write (e.g. a full disk) fails the job instead of leaving a truncated file
+    const bool written = m_tree->Write() > 0 && !m_file->TestBit(TFile::kWriteError);
     m_file->Close();
     delete m_file;
     m_file = nullptr;
+    if (!written)
+    {
+      std::cerr << Name() << ": writing " << m_output << " failed" << std::endl;
+      std::exit(EXIT_FAILURE);
+    }
   }
   return Fun4AllReturnCodes::EVENT_OK;
 }

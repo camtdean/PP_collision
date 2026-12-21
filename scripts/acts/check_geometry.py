@@ -20,9 +20,9 @@ from acts_worker import build_tracking_geometry  # noqa: E402
 
 
 def geometry_id(surface):
-    """(volume, layer, approach, sensitive) of a surface's geometry identifier."""
+    """(volume, boundary, layer, approach, sensitive, extra) of a surface's geometry identifier."""
     gid = surface.geometryId
-    return gid.volume, gid.layer, gid.approach, gid.sensitive
+    return gid.volume, gid.boundary, gid.layer, gid.approach, gid.sensitive, gid.extra
 
 
 def main():
@@ -40,12 +40,13 @@ def main():
     geometry.visitSurfaces(surfaces.append, False)
     by_volume, with_material, ids_with_material = collections.Counter(), collections.Counter(), set()
     for surface in surfaces:
-        vol, lay, app, sen = geometry_id(surface)
+        gid = geometry_id(surface)
+        vol, app, sen = gid[0], gid[3], gid[4]
         kind = "sensitive" if sen else ("approach" if app else "layer/other")
         by_volume[(vol, kind)] += 1
         if surface.surfaceMaterial is not None:
             with_material[(vol, kind)] += 1
-            ids_with_material.add((vol, lay, app, sen))
+            ids_with_material.add(gid)
     print(f"{len(surfaces)} surfaces visited (sensitive and passive)")
     print(f"  {'volume':>6} {'kind':12} {'surfaces':>9} {'with material':>14}")
     for key in sorted(by_volume):
@@ -54,7 +55,7 @@ def main():
     if args.material_map:
         with open(args.material_map) as f:
             entries = json.load(f)["Surfaces"]["entries"]
-        keys = ("volume", "layer", "approach", "sensitive")
+        keys = ("volume", "boundary", "layer", "approach", "sensitive", "extra")
         unmatched = [e for e in entries if tuple(e.get(k, 0) for k in keys) not in ids_with_material]
         print(f"material map: {len(entries)} surface entries, {len(entries) - len(unmatched)} landed on a surface, "
               f"{len(unmatched)} found none")

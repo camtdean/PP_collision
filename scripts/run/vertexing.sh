@@ -135,12 +135,15 @@ EOF
         python eval_vertex_reconstruction.py --run_config "$RUN_CONFIG" "$@"
         ;;
     compare)
-        # the newest eval output under root_dir (<backbone>/<track head>/data/); --csv <file> overrides it
-        [[ -d $ROOT_DIR ]] || { echo "root_dir $ROOT_DIR does not exist: run 'eval' first" >&2; exit 1; }
-        csv=$(find "$ROOT_DIR" -name '*_per_point_data.csv' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2- || true)
-        [[ -n "$csv" ]] || { echo "no per-point CSV under $ROOT_DIR: run 'eval' first" >&2; exit 1; }
-        echo "comparing on $csv"
-        python "$REPO/scripts/acts/compare_vertexing.py" --csv "$csv" --detector "$DETECTOR" "$@"
+        # the newest eval output under root_dir (<backbone>/<track head>/data/), unless --csv <file> is given
+        if [[ " $* " != *" --csv"* ]]; then
+            [[ -d $ROOT_DIR ]] || { echo "root_dir $ROOT_DIR does not exist: run 'eval' first" >&2; exit 1; }
+            csv=$(find "$ROOT_DIR" -name '*_per_point_data.csv' -printf '%T@ %p\n' | sort -n | tail -1 | cut -d' ' -f2- || true)
+            [[ -n "$csv" ]] || { echo "no per-point CSV under $ROOT_DIR: run 'eval' first" >&2; exit 1; }
+            echo "comparing on $csv"
+            set -- --csv "$csv" "$@"
+        fi
+        python "$REPO/scripts/acts/compare_vertexing.py" --detector "$DETECTOR" "$@"
         ;;
     *)
         sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'

@@ -8,7 +8,8 @@ AM_CPPFLAGS = \
 AM_LDFLAGS = \
   -L$(libdir) \
   -L$(OFFLINE_MAIN)/lib \
-  -L$(OFFLINE_MAIN)/lib64
+  -L$(OFFLINE_MAIN)/lib64 \
+  -L$(ROOTSYS)/lib
 
 pkginclude_HEADERS = \
   SpacepointDumper.h
@@ -25,7 +26,8 @@ libspacepointdumper_la_LIBADD = \
   -lg4eval \
   -lphg4hit \
   -ltrack_io \
-  -lglobalvertex_io
+  -lglobalvertex_io \
+  -lEG
 
 BUILT_SOURCES = testexternals.cc
 

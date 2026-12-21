@@ -15,7 +15,7 @@
 #   HYBRID_MAX_LR, HYBRID_MIN_LR   hybrid's learning rates (pure: the config's)
 set -euo pipefail
 
-CHECKPOINT_DIR=${CHECKPOINT_DIR:-/home/bmartin/checkpoint}
+CHECKPOINT_DIR=$(realpath -m "${CHECKPOINT_DIR:-/home/bmartin/checkpoint}")   # absolute: the script changes directory
 EVENTS=${EVENTS:-70000}
 BATCH=${BATCH:-16}
 VAL_EVENTS=${VAL_EVENTS:-2000}
