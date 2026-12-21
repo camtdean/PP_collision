@@ -87,7 +87,11 @@ class _ActsWorker:
         """Ends the worker and prints its failure summary (the lines from "ACTS worker:" on)."""
         if self.process.poll() is None:
             self.process.stdin.close()
-            self.process.wait(timeout=30)
+            try:
+                self.process.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
         if not os.path.exists(self.log_path):       # closed before
             return
         text = self.log().splitlines()

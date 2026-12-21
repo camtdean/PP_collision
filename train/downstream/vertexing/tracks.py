@@ -49,7 +49,7 @@ def _centre_on_tracks(values, track, assigned, n_tracks, min_hits, eps):
     n = _per_track_sum(mask, track, n_tracks).clamp(min=eps)
     values = [v.masked_fill(~assigned, 0.0) for v in values]          # unassigned hits can't add NaN
     means = [_per_track_sum(v, track, n_tracks) / n for v in values]
-    return [(v - m.gather(1, track)) * mask for v, m in zip(values, means)], means, n, n >= min_hits
+    return [(v - m.gather(1, track)) * mask for v, m in zip(values, means, strict=True)], means, n, n >= min_hits
 
 def _line_fit(u, v, track, assigned, n_tracks, min_hits, eps=1e-12):
     """
@@ -318,15 +318,15 @@ class _FieldMap:
             self.values[x.device] = next(iter(self.values.values())).to(x.device)
         values = self.values[x.device]
         lower, fraction = [], []
-        for c, (start, step, n) in zip(coordinates, self.axes):
+        for c, (start, step, n) in zip(coordinates, self.axes, strict=True):
             t = ((c - start) / step).clamp(0, n - 1 - 1e-9)
             lower.append(t.floor().long())
             fraction.append(t - t.floor())
         result = torch.zeros_like(x)
         for corner in range(2 ** len(lower)):
             bits = [(corner >> d) & 1 for d in range(len(lower))]
-            weight = math.prod(f if b else 1 - f for f, b in zip(fraction, bits))
-            result = result + weight * values[tuple(i + b for i, b in zip(lower, bits))]
+            weight = math.prod(f if b else 1 - f for f, b in zip(fraction, bits, strict=True))
+            result = result + weight * values[tuple(i + b for i, b in zip(lower, bits, strict=True))]
         return result
 
 @functools.lru_cache(maxsize=None)

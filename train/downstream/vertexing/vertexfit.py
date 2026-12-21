@@ -102,7 +102,7 @@ class VertexFit(nn.Module):
                 "covariance": torch.diag_embed(seeds.new_full(seeds.shape, self.initial_variance)),
                 "compatibility": torch.full_like(links, torch.inf), "weight": torch.zeros_like(links),
                 "chi2": seeds.new_zeros(seeds.shape[:2]), "ndf": seeds.new_full(seeds.shape[:2], -3.0),
-                **dict(zip(_LINEARISATION, (A, B, q_minus_c, G, *_project(A, B, G))))}
+                **dict(zip(_LINEARISATION, (A, B, q_minus_c, G, *_project(A, B, G)), strict=True))}
 
     def empty_vertices(self, n_events, n_vertices, n_tracks, dtype, device):
         """Unused vertex slots (B, K) in the layout of new_vertices (finite, invertible stand-ins)."""
@@ -116,7 +116,7 @@ class VertexFit(nn.Module):
                 "ip_weight": eye(2, n_tracks), "covariance": eye(3) * self.initial_variance,
                 "compatibility": zeros(n_tracks) + torch.inf, "weight": zeros(n_tracks), "chi2": zeros(),
                 "ndf": zeros() - 3.0,
-                **dict(zip(_LINEARISATION, (A, B, zeros(n_tracks, 5), G, *_project(A, B, G))))}
+                **dict(zip(_LINEARISATION, (A, B, zeros(n_tracks, 5), G, *_project(A, B, G)), strict=True))}
 
     def compatibility(self, state, position):
         """Each track's chi2 (..., T) to the vertices at position (..., 3), on the 2D frame of its 3D impact
@@ -131,7 +131,7 @@ class VertexFit(nn.Module):
             return
         A, B, q_minus_c, G = _linearise(tracks["perigee"][at[0]], tracks["covariance"][at[0]], tracks["bz"][at[0]],
                                         tracks["beam"], state["lin_point"][at].unsqueeze(1))
-        for key, value in zip(_LINEARISATION, (A, B, q_minus_c, G, *_project(A, B, G))):
+        for key, value in zip(_LINEARISATION, (A, B, q_minus_c, G, *_project(A, B, G)), strict=True):
             state[key] = state[key].index_put(at, value)
 
     def _kalman(self, state, weight):

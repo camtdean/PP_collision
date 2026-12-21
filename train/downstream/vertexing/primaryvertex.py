@@ -164,7 +164,7 @@ class PrimaryVertices(nn.Module):
                     [seed[:, 0], seed[:, 1], perigee[events, dz.argmin(dim=1), 1]], -1), seed)
                 moved = empty.nonzero().squeeze(1)
                 links, *transport = (old.index_put((moved,), new) for old, new in zip(
-                    (links, *transport), self._links(seed[moved], _events(tracks, moved), preselection)))
+                    (links, *transport), self._links(seed[moved], _events(tracks, moved), preselection), strict=True))
                 alive = alive & (links > 0.5).any(dim=1)
             if not alive.any():
                 break

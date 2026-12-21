@@ -103,7 +103,7 @@ def write_per_point_csv(columns, path):
     with open(path, "w", newline="") as f:
         writer = csv.writer(f, lineterminator=os.linesep)
         writer.writerow(columns)
-        for row in zip(*(c.tolist() for c in columns.values())):
+        for row in zip(*(c.tolist() for c in columns.values()), strict=True):
             writer.writerow(["" if v != v else v for v in row])    # v != v only for NaN
 
 
@@ -134,7 +134,7 @@ def per_point_columns(first_event, grouped, label, reg, mask, class_probs, mask_
         "point_idx": n.cpu().numpy(),
         **{name: col(grouped[..., k]) for k, name in enumerate(("E_norm", "eta_norm", "phi_norm", "r_norm"))},
         **{name: col(reg[..., k]) for k, name in enumerate(("px", "py", "pz"))},
-        **{name: col(reg[..., k]) for k, name in zip((3, 4, 5), ("vtx_x", "vtx_y", "vtx_z"))},
+        **{name: col(reg[..., k]) for k, name in zip((3, 4, 5), ("vtx_x", "vtx_y", "vtx_z"), strict=True)},
         **{name: col(vertex[:, k]) for k, name in enumerate(RECO_COLUMNS)},
         "charge": col(reg[..., 6]), "energy": col(reg[..., 7]),
         "seg_target": label.to(mask.device)[b, n].cpu().numpy(),
@@ -591,7 +591,7 @@ class DownstreamTrainer():
                         "masks": (hit_vertex == torch.arange(n, device=self.device).unsqueeze(-1)).float(),
                         "positions": vertices[:n].float()}
                        for n, hit_vertex, vertices in zip(truth["n_primary_vertices"].tolist(), truth["hit_vertex"],
-                                                          truth["primary_vertices"])]
+                                                          truth["primary_vertices"], strict=True)]
             loss, terms = 0.0, None
             for out in [raw] + (raw["aux_list"] if aux else []):
                 losses = compute_vertex_set_loss(
@@ -765,7 +765,7 @@ class DownstreamTrainer():
                           + (f" | steps skipped (non-finite gradient): {results['skipped']}" if results["skipped"] else "")
                           + f"\n  Train Loss: {row[0]:.6f} | Val Loss: {row[1]:.6f}\n"
                           f"  PV residual median (cm): train {row[2]:.4f} | val {row[3]:.4f} (PV found: {row[4]:.3f})\n  "
-                          + " | ".join(f"{term}: {v:.6f}" for term, v in zip(terms[m], row[5:])) + "\n" + "-" * 80)
+                          + " | ".join(f"{term}: {v:.6f}" for term, v in zip(terms[m], row[5:-1], strict=True)) + "\n" + "-" * 80)
                 # bests, early-stopping count and schedule first: every checkpoint then holds the next epoch's state
                 new_loss, new_pv, selected, stop = self._end_of_epoch(state, epoch, val_loss, row[3], row[4])
                 if new_pv:
@@ -788,7 +788,7 @@ class DownstreamTrainer():
         from anneal_from (the rates when the anneal began) down to min_lr, reached at the last step."""
         settings, k = state["settings"], state["anneal_step"]
         f = (1 + math.cos(math.pi * k / settings["anneal_epochs"])) / 2
-        for group, start in zip(state["optimizer"].param_groups, state["anneal_from"]):
+        for group, start in zip(state["optimizer"].param_groups, state["anneal_from"], strict=True):
             group["lr"] = settings["min_lr"] + (start - settings["min_lr"]) * f
 
     def _end_of_epoch(self, state, epoch, val_loss, val_pv_median, val_pv_rate):
@@ -987,7 +987,7 @@ class DownstreamTrainer():
                                                                           "acts_refit_failed")]
                              + [result["vertex_from_fallback"].to(zeros.dtype)], dim=-1)
         return list(zip(result["vertex_estimate"].cpu().split(sizes), result["fit_is_valid"].cpu().split(sizes),
-                        counts.cpu().split(sizes)))
+                        counts.cpu().split(sizes), strict=True))
 
     def inference(self, checkpoint_path, max_events=None, pretrain=True, save_csv=False, csv_output_path=None,
                   pure_checkpoint_path=None, vertex_checkpoint_path=None):

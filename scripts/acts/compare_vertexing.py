@@ -146,7 +146,7 @@ def secondary_vertices(outs, events):
     ones (against their true SV); the true SVs found and the findable ones found."""
     n_found, n_true, n_findable, n_matched, residual, matched_residual, found, found_findable = \
         [], [], [], [], [], [], 0, 0
-    for o, e in zip(outs, events):
+    for o, e in zip(outs, events, strict=True):
         valid = o["sv_is_valid"][0].numpy()
         masks = o["sv_track_mask"][0].numpy().astype(bool)
         candidate = o["displaced_mask"][0].numpy().astype(bool)
@@ -188,7 +188,7 @@ def acts_vertices(head, outs):
             with open(os.path.join(tmp, f"event{e:09d}-tracks.csv"), "w", newline="") as f:
                 writer = csv.writer(f, lineterminator="\n")   # LF only: ACTS keeps a CR in the last column
                 writer.writerow(TRACK_COLUMNS)
-                for i, (p, c) in enumerate(zip(params[keep], cov[keep])):
+                for i, (p, c) in enumerate(zip(params[keep], cov[keep], strict=True)):
                     writer.writerow([i, *p[:5], *np.diag(c)[:5], *(c[a, b] for a in range(5) for b in range(5) if a != b)])
         command = head.tracks.acts_worker_command()
         if command[:2] == ["singularity", "exec"]:
@@ -229,7 +229,7 @@ STYLE.update({SV_ALL: STYLE["HybridVertexHead"], SV_MATCHED: STYLE["HybridVertex
 def residual_panels(row, tracks, runs, limit, what, unit):
     """Histograms of residuals (N, 3) reco - true in x, y, z and 3D on four axes, one histogram per run (values
     beyond limit, 3D 1.5 x limit, in the end bins)."""
-    for k, (ax, name) in enumerate(zip(row, ("x", "y", "z", "3D"))):
+    for k, (ax, name) in enumerate(zip(row, ("x", "y", "z", "3D"), strict=True)):
         edges = np.linspace(0 if k == 3 else -limit, 1.5 * limit if k == 3 else limit, 61)
         for label, residual in runs.items():
             residual = residual[np.isfinite(residual).all(axis=1)]
@@ -269,7 +269,7 @@ def figure(path, rows, columns, draw):
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig, axes = plt.subplots(len(rows), columns, figsize=(4.5 * columns, 4.2 * len(rows)), squeeze=False)
-    for axes_row, row in zip(axes, rows):
+    for axes_row, row in zip(axes, rows, strict=True):
         draw(axes_row, row)
     fig.tight_layout()
     fig.savefig(path, dpi=130)
@@ -325,7 +325,7 @@ def main():
         sv[tracks] = secondary_vertices(outs, events)
         panels[tracks] = {k: v - truth for k, v in runs.items()}
         table += [table_row(f"{tracks:7s} {name:24s}", residual) for name, residual in panels[tracks].items()]
-        for e, o, a, n in zip(events, outs, acts, n_found):
+        for e, o, a, n in zip(events, outs, acts, n_found, strict=True):
             rows.append([e[0], tracks, int((o["track_weight"][0] > 0).sum()), *e[2], *e[3],
                          *o["vertex_estimate"][0].double().tolist(), int(o["vertex_fallback_step"]),
                          int(o["vertex_n_tracks"]), int(o["sv_is_valid"].sum()), int(e[5].max(initial=-1)) + 1,

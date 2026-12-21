@@ -168,7 +168,8 @@ class HybridVertexHead(nn.Module):
 
         # the PV's outputs; per-track ones NaN for tracks without a fit
         weight = (pv_state["weight"] * (pv_state["links"] > 0.5))[:, 0]
-        loc, axes = _impact_at_points(inputs["perigee"], inputs["bz"], inputs["beam"], pv.nan_to_num().unsqueeze(1))
+        loc, axes = _impact_at_points(torch.where(bad.unsqueeze(-1), inputs["perigee"], tracks["track_parameters"][..., :5]),
+                                      inputs["bz"], inputs["beam"], pv.nan_to_num().unsqueeze(1))
         per_track = lambda v: v.masked_fill(_expand(bad | ~valid.unsqueeze(-1), v), torch.nan)  # noqa: E731
         result.update({
             "vertex_estimate": pv, "fit_is_valid": valid, "vertex_from_fallback": step > 0,

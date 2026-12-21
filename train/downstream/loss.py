@@ -507,7 +507,7 @@ def compute_point_loss(outputs, targets, mask, matcher, no_object_class=0):
 
     # Matched classification loss
     if num_matched > 0:
-        target_classes_o = torch.cat([t["labels"][J] for t, (_, J) in zip(targets, indices)]) # (num_matched_total,)
+        target_classes_o = torch.cat([t["labels"][J] for t, (_, J) in zip(targets, indices, strict=True)]) # (num_matched_total,)
         #target_classes[src_batch_idx, src_idx] = target_classes_o
         
         matched_probs = outputs["pred_probs"][src_batch_idx, src_idx] #(num_matched_total, C)
@@ -521,9 +521,9 @@ def compute_point_loss(outputs, targets, mask, matcher, no_object_class=0):
         # joint_track_finding_trainer._build_joint_outputs); keying only on the targets
         # made this raise KeyError on outputs["track_reg_result"].
         if "track_reg_result" in outputs and all("track_info" in t for t in targets):
-            target_track_info = torch.cat([t["track_info"][J] for t, (_, J) in zip(targets, indices)]) #(num_matched_total, num_track_features)
+            target_track_info = torch.cat([t["track_info"][J] for t, (_, J) in zip(targets, indices, strict=True)]) #(num_matched_total, num_track_features)
             pred_track_info = outputs["track_reg_result"][src_batch_idx, src_idx] #(num_matched_total, num_track_features)
-            valid_track = torch.cat([t["valid_tracks"][J] for t, (_, J) in zip(targets, indices)]) #(num_matched_total,)
+            valid_track = torch.cat([t["valid_tracks"][J] for t, (_, J) in zip(targets, indices, strict=True)]) #(num_matched_total,)
             # Apply valid track mask
             if valid_track.any():
                 pred_track_info = pred_track_info[valid_track]
@@ -540,7 +540,7 @@ def compute_point_loss(outputs, targets, mask, matcher, no_object_class=0):
                     "targets contain 'pid_labels' but outputs is missing 'pid_probs'. "
                     "Ensure the model head produces pid_probs when pid_labels are provided."
                 )
-            target_pid_labels = torch.cat([t["pid_labels"][J] for t, (_, J) in zip(targets, indices)]) #(num_matched_total,)
+            target_pid_labels = torch.cat([t["pid_labels"][J] for t, (_, J) in zip(targets, indices, strict=True)]) #(num_matched_total,)
             pred_pid_probs = outputs["pid_probs"][src_batch_idx, src_idx]  #(num_matched_total, num_pid_classes)
             loss_pid_ce = F.nll_loss(torch.log(pred_pid_probs + 1e-6),
                                      target_pid_labels, reduction='sum')
@@ -564,7 +564,7 @@ def compute_point_loss(outputs, targets, mask, matcher, no_object_class=0):
     if num_matched > 0:
         # Gather matched pairs across all batches
         src_masks = outputs["pred_masks"][src_batch_idx, src_idx]  # (M, P)
-        tgt_masks = torch.cat([t["masks"][i] for t, (_, i) in zip(targets, indices)]).to(device)
+        tgt_masks = torch.cat([t["masks"][i] for t, (_, i) in zip(targets, indices, strict=True)]).to(device)
         #tgt_masks = torch.cat([t["masks"] for t in targets])[tgt_batch_idx, tgt_idx]
         valid = mask[src_batch_idx]  # (M, P)
         #print(src_masks.shape, tgt_masks.shape, valid.shape)
@@ -936,7 +936,7 @@ def compute_vertex_set_loss(outputs, targets, mask, matcher, no_object_class=0, 
     losses = compute_point_loss(outputs, targets, mask, lambda *_: indices, no_object_class)
     log_variance = outputs["pred_log_variance"][_get_src_permutation_idx(indices)].float()
     residual = (outputs["pred_positions"][_get_src_permutation_idx(indices)].float()
-                - torch.cat([t["positions"][J] for t, (_, J) in zip(targets, indices)]).float())
+                - torch.cat([t["positions"][J] for t, (_, J) in zip(targets, indices, strict=True)]).float())
     losses["loss_position"] = ((position_beta * log_variance).exp().detach() * 0.5
                                * (log_variance + residual ** 2 / log_variance.exp())).sum() / len(targets)
     losses["loss_position_l1"] = residual.abs().sum() / len(targets)
