@@ -137,7 +137,8 @@ class HybridVertexHead(nn.Module):
                 track_parameters (B, T, 6) cm, track_position, track_direction (B, T, 3), track_weight,
                 track_quality_mask, track_input_mask (the vertex fit's tracks: a weight, a fit and a finite
                 covariance), track_sigma (B, T, 2) d0, z0 errors (cm) x track_error_scale, track_vertex_weight
-                (B, T) each track's weight in the PV fit, track_chi2 (its 3D compatibility), track_dca (B, T) and
+                (B, T) each track's weight in the PV fit (x its pv_score, without P(real)), track_chi2 (its 3D
+                compatibility, also of tracks not in the fit; NaN without a covariance), track_dca (B, T) and
                 track_closest_approach_point (B, T, 3) (the helix's 3D closest approach to the PV);
                 acts_failed (B, T) with use_acts: usable by the hit fit, lost by ACTS;
                 acts_refit_failed (B, T) with the Kalman refit: usable by the hit fit, propagated from its state (refit failed);
@@ -153,7 +154,8 @@ class HybridVertexHead(nn.Module):
                                              track_covariance))
 
     def from_tracks(self, tracks, inputs):
-        """forward's outputs from TrackBuilder's two dicts: tracks (outputs, passed on) and inputs (the vertex fit's)."""
+        """forward's outputs from TrackBuilder's two dicts: tracks (outputs, passed on) and inputs (the vertex fit's; its
+        track_covariance is optional: without it, tracks not in the fit have no track_chi2)."""
         # the vertices kept: the first slots, in the order found (the PV: slot 0)
         state, kept, step = self.primary(inputs)
         secondary = {}
@@ -184,16 +186,31 @@ class HybridVertexHead(nn.Module):
             pv_state, pv = self._pv(state, valid)
         return {**self.secondary.outputs(sv_state, sv_ok, pv, pv_state["covariance"][:, 0]), **found}, state
 
+    def _track_chi2(self, tracks, inputs, pv_state, pv):
+        """Each track's chi2 (B, T) to the PV pv (B, 1, 3), also of tracks not in the fit (NaN without a covariance)."""
+        chi2 = self.vertex_fit.compatibility(pv_state, pv).squeeze(1).masked_fill(~inputs["input"], torch.nan)
+        covariance = inputs.get("track_covariance")
+        if covariance is None:
+            return chi2
+        unused = ~inputs["input"] & torch.isfinite(covariance).all(dim=(-2, -1))
+        if not unused.any():
+            return chi2
+        # the fit has stand-ins for them: their own perigee and covariance, linearised as the fit's tracks
+        own = {**inputs, "perigee": torch.where(unused.unsqueeze(-1), tracks["track_parameters"][..., :5], inputs["perigee"]),
+               "covariance": torch.where(unused[..., None, None], covariance, inputs["covariance"])}
+        state = self.vertex_fit.new_vertices(pv_state["seed"], torch.zeros_like(pv_state["links"]), own)
+        return torch.where(unused, self.vertex_fit.compatibility(state, pv).squeeze(1), chi2)
+
     def _primary_outputs(self, tracks, inputs, state, kept, step):
         """The outputs of the PV and of all primary vertices; per-track ones NaN for tracks without a fit."""
         bad, valid = tracks["track_parameters"][..., 0].isnan(), step >= 0
         pv_state, pv = self._pv(state, valid)
-        weight = (pv_state["weight"] * (pv_state["links"] > 0.5))[:, 0]
+        weight = self.vertex_fit.track_weights(pv_state)[:, 0]
         loc, axes = _impact_at_points(torch.where(bad.unsqueeze(-1), inputs["perigee"], tracks["track_parameters"][..., :5]),
                                       inputs["bz"], inputs["beam"], pv.nan_to_num().unsqueeze(1))
         per_track = lambda v: v.masked_fill(_expand(bad | ~valid.unsqueeze(-1), v), torch.nan)  # noqa: E731
         # all primary vertices (pileup), in the order found; each track's (weight >= 0.5, else -1)
-        fit_weight = state["weight"] * (state["links"] > 0.5) * kept.unsqueeze(-1)
+        fit_weight = self.vertex_fit.track_weights(state) * kept.unsqueeze(-1)
         best, index = fit_weight.max(dim=1)
         return {
             "vertex_estimate": pv, "fit_is_valid": valid, "vertex_from_fallback": step > 0,
@@ -202,7 +219,7 @@ class HybridVertexHead(nn.Module):
             "chi_square": pv_state["chi2"][:, 0].masked_fill(~valid, torch.nan),
             "vertex_ndf": pv_state["ndf"][:, 0].masked_fill(~valid, torch.nan),
             "track_vertex_weight": weight.masked_fill(bad, 0.0), "vertex_n_tracks": (weight >= 0.5).sum(-1),
-            "track_chi2": per_track(self.vertex_fit.compatibility(pv_state, pv.nan_to_num().unsqueeze(1)).squeeze(1)),
+            "track_chi2": per_track(self._track_chi2(tracks, inputs, pv_state, pv.nan_to_num().unsqueeze(1))),
             "track_dca": per_track(loc.norm(dim=-1)),
             "track_closest_approach_point": per_track(pv.nan_to_num().unsqueeze(1) + (loc.unsqueeze(-1) * axes).sum(-2)),
             "primary_vertices": state["position"].masked_fill(~kept.unsqueeze(-1), torch.nan),

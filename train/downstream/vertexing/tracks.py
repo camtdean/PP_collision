@@ -86,7 +86,8 @@ class TrackBuilder(nn.Module):
             track_covariance as HybridVertexHead.forward.
             dict, the vertex fit's tracks (stand-ins where not input): perigee (B, T, 5) cm, covariance (B, T, 5, 5)
             x track_error_scale^2, bz (B, T) Bz at the perigee, n_hits (inf for given tracks), n_silicon_hits,
-            input (track_input_mask), weight (B, T) (0 where not input), beam (2,) the beam line's (x, y).
+            input (track_input_mask), weight (B, T) (0 where not input), beam (2,) the beam line's (x, y);
+            track_covariance (B, T, 5, 5): covariance of every track with a fit, also where not input (NaN: none).
         """
         lost, n_hits, n_silicon_hits = {}, None, None
         if track_parameters is None:
@@ -136,7 +137,7 @@ class TrackBuilder(nn.Module):
 
     def _weighted(self, class_probs, perigee, covariance):
         """Each track's usability and weight, from its perigee (B, T, 6) and covariance (B, T, 5, 5) in cm: forward's
-        outputs of every route, and the vertex fit's perigee, covariance, input and weight."""
+        outputs of every route, and the vertex fit's perigee, covariance, input, weight and track_covariance."""
         sigma = torch.stack([covariance[..., 0, 0], covariance[..., 1, 1]], dim=-1).sqrt()
         bad = ~torch.isfinite(perigee[..., :5]).all(dim=-1)          # tracks without a fit
         pT, beam_dca = torch.sin(perigee[..., 3]) / perigee[..., 4].abs(), perigee[..., 0].abs()
@@ -176,4 +177,6 @@ class TrackBuilder(nn.Module):
                                    perigee.new_tensor([0.0, 0.0, 0.0, math.pi / 2, 1.0])),
             "covariance": torch.where(fitted[..., None, None], covariance,
                                       torch.eye(5, dtype=covariance.dtype, device=covariance.device)),
-            "input": fitted, "weight": weight * fitted}
+            "input": fitted, "weight": weight * fitted,
+            "track_covariance": covariance.masked_fill(
+                (bad | ~torch.isfinite(covariance).all(dim=(-2, -1)))[..., None, None], torch.nan)}

@@ -125,6 +125,11 @@ class VertexFit(nn.Module):
                 "ndf": zeros() - 3.0,
                 **dict(zip(_LINEARISATION, (A, B, zeros(n_tracks, 5), G, *_project(A, B, G)), strict=True))}
 
+    @staticmethod
+    def track_weights(state):
+        """Each track's weight (B, K, T) in the vertices' fits, without its own tracks["weight"]."""
+        return state["weight"] * state["score"]
+
     def compatibility(self, state, position):
         """Each track's chi2 (..., T) to the vertices at position (..., 3), on the 2D frame of its 3D impact
         parameters at the seed (ACTS's 3D vertex compatibility)."""
