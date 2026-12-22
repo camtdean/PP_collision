@@ -117,6 +117,28 @@ class PrimaryVertices(nn.Module):
         return _density_seed(tracks["perigee"][..., 0], tracks["perigee"][..., 1], tracks["covariance"][..., :2, :2], weight,
                              self.seed_d0_significance, self.seed_z0_significance)
 
+    def _seed_and_prior(self, tracks, z):
+        """The seed (B, 3) on the beam line at z (B,), and the vertex prior's centre (B, 3) and variance (3,) (None: the
+        fit's): the beam spot, or the seed."""
+        seed = torch.cat([tracks["beam"].expand(len(z), 2), z.nan_to_num().unsqueeze(-1)], -1)
+        if not self.beam_spot:
+            return seed, seed, None
+        return (seed, torch.cat([seed[:, :2], torch.full_like(seed[:, 2:], self.beam_spot_z)], -1),
+                [self.beam_spot_sigma_xy ** 2] * 2 + [self.beam_spot_sigma_z ** 2])
+
+    def single_vertex(self, tracks):
+        """
+        The training fit: one vertex per event from the density seed, with the finder's memberships but without its
+        search: the vertex state (B, 1) and which events have a seed (B,). tracks as forward's, with pv_score.
+        """
+        with torch.no_grad():
+            z = self.seed_z(tracks, tracks["weight"] * tracks["pv_score"])
+        seed, prior, prior_variance = self._seed_and_prior(tracks, z)
+        links = self._links(seed, tracks, (self.tracks_max_z_interval, self.tracks_max_significance))[0]
+        return self.vertex_fit.fit_once(seed.unsqueeze(1), links.unsqueeze(1), tracks, prior=prior.unsqueeze(1),
+                                        prior_variance=prior_variance, score=tracks["pv_score"].unsqueeze(1)
+                                        ), torch.isfinite(z)
+
     def forward(self, tracks):
         """
         The primary vertices of each event's tracks: the vertex states (B, K = max_vertices) and kept (B, K), the kept
@@ -171,7 +193,6 @@ class PrimaryVertices(nn.Module):
         alive = pool.sum(-1) >= 2
         events = torch.arange(n_events, device=track_weight.device)
         score = tracks.get("pv_score", torch.ones_like(track_weight))
-        prior_variance = ([self.beam_spot_sigma_xy ** 2] * 2 + [self.beam_spot_sigma_z ** 2]) if self.beam_spot else None
         for _ in range(n_tracks):                   # each pass takes >= 1 track from the pool of alive events
             alive = alive & ~kept.all(dim=1)
             if not alive.any():
@@ -179,8 +200,7 @@ class PrimaryVertices(nn.Module):
             slot = (~kept).to(torch.int8).argmax(dim=1)
             z = self.seed_z(tracks, track_weight * score * pool)
             alive = alive & torch.isfinite(z)
-            seed = torch.cat([tracks["beam"].expand(n_events, 2), z.nan_to_num().unsqueeze(-1)], -1)
-            prior = torch.cat([seed[:, :2], torch.full_like(seed[:, 2:], self.beam_spot_z)], -1) if self.beam_spot else seed
+            seed, prior, prior_variance = self._seed_and_prior(tracks, z)
             links, *transport = self._links(seed, tracks, preselection)
             # no track: move the seed to the nearest unused track's z0 and try again
             empty = alive & ~(links > 0.5).any(dim=1)

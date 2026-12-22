@@ -164,6 +164,38 @@ class VertexFit(nn.Module):
             weight * (r.unsqueeze(-2) @ G_B @ r.unsqueeze(-1)).squeeze(-1).squeeze(-1)).sum(-1)
         return position, covariance, chi2, 2 * weight.sum(-1) - 3
 
+    def _annealed_weights(self, state, iteration, shared):
+        """
+        Each track's weight (B, K, T) at iteration's temperature T, with membership f:
+        f exp(-chi2/2T) / (exp(-cut/2T) + sum over the track's vertices f_v exp(-chi2_v/2T)) (not shared: its own only).
+        """
+        t2 = 2.0 * self.annealing_temperatures[min(iteration, len(self.annealing_temperatures) - 1)]
+        f = state["links"]
+        # (unlinked: a large negative stand-in, not -inf, so that the gradient stays finite)
+        log_terms = torch.where(f > 0, torch.log(f.clamp(min=1e-300)) - state["compatibility"].clamp(max=1e30) / t2, -1e30)
+        log_denominator = torch.logaddexp(torch.logsumexp(log_terms, dim=1, keepdim=True) if shared else log_terms,
+                                          log_terms.new_tensor(-self.annealing_cut_off / t2))
+        return torch.exp(log_terms - log_denominator).nan_to_num(0.0)
+
+    def fit_once(self, seeds, links, tracks, **settings):
+        """
+        The training fit: vertices at seeds (B, K, 3) with links (B, K, T) and new_vertices's other settings, each on its
+        own, through the annealing temperatures (at least two passes), each pass linearised at the last one's position.
+        Differentiable in links, score and the tracks' covariance; the points it linearises at are constants.
+        """
+        state = self.new_vertices(seeds.detach(), links, tracks, **settings)
+        everywhere = torch.ones(seeds.shape[:2], dtype=torch.bool, device=seeds.device).nonzero(as_tuple=True)
+        for iteration in range(max(2, len(self.annealing_temperatures))):
+            if iteration:
+                state["lin_point"] = state["position"].detach()
+                self._relinearise(state, everywhere, tracks)
+            state["compatibility"] = self.compatibility(state, state["position"].detach())
+            state["weight"] = self._annealed_weights(state, iteration, shared=False)
+            state.update(zip(("position", "covariance", "chi2", "ndf"), self._kalman(
+                state, state["weight"] * (state["weight"] > self.fit_min_weight) * tracks["weight"].unsqueeze(1)
+                * state["score"]), strict=True))
+        return state
+
     def fit(self, state, which, tracks, shared=True):
         """
         ACTS's adaptive multi-vertex fit of the vertices which (B, K) (the others keep their state; their stored
@@ -186,15 +218,7 @@ class VertexFit(nn.Module):
             fitted = {key: state[key][at] for key in ("seed", "prior", "prior_variance", "ip_loc", "ip_axes",
                                                       "ip_weight", "score", "A", "q_minus_c", "G_B", "AtG_B")}
             state["compatibility"] = state["compatibility"].index_put(at, self.compatibility(fitted, old))
-            # weight = f exp(-chi2/2T) / (exp(-cut/2T) + sum over the track's vertices f_v exp(-chi2_v/2T))
-            t2 = 2.0 * temperatures[min(iteration, len(temperatures) - 1)]
-            f = state["links"]
-            # (unlinked: a large negative stand-in, not -inf, so that the gradient stays finite)
-            log_terms = torch.where(f > 0, torch.log(f.clamp(min=1e-300)) - state["compatibility"].clamp(max=1e30) / t2,
-                                    -1e30)
-            log_denominator = torch.logaddexp(torch.logsumexp(log_terms, dim=1, keepdim=True) if shared else log_terms,
-                                              log_terms.new_tensor(-self.annealing_cut_off / t2))
-            state["weight"] = torch.where(active.unsqueeze(-1), torch.exp(log_terms - log_denominator).nan_to_num(0.0),
+            state["weight"] = torch.where(active.unsqueeze(-1), self._annealed_weights(state, iteration, shared),
                                           state["weight"])
             weight = state["weight"][at]
             position, covariance, chi2, ndf = self._kalman(fitted, weight * (weight > self.fit_min_weight)
