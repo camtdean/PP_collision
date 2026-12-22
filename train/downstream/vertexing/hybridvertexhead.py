@@ -16,6 +16,7 @@ import torch
 import torch.nn as nn
 
 from .acts import ActsPropagator
+from .calibration import Calibration
 from .detector import Detector
 from .helix_tools import _expand, _impact_at_points
 from .primaryvertex import PrimaryVertices
@@ -53,8 +54,11 @@ class HybridVertexHead(nn.Module):
         find_secondary, refit_pv: SVs, and the PV refitted together with them (tracks shared).
         scorer: TrackScorer's settings: a network (self.scorer) scores each track for coming from a primary vertex and
             scales its z0 error; None: none.
+        calibration: Calibration's settings (self.calibration): the tracks' beam line and errors corrected before the scorer
+            and the vertices; None: none.
     """
-    def __init__(self, find_secondary: bool = True, refit_pv: bool = True, scorer: dict = None, **settings):
+    def __init__(self, find_secondary: bool = True, refit_pv: bool = True, scorer: dict = None, calibration: dict = None,
+                 **settings):
         super().__init__()
         unknown = sorted(set(settings) - self.setting_names())
         if unknown:
@@ -65,11 +69,12 @@ class HybridVertexHead(nn.Module):
         self.tracks, self.vertex_fit = part(TrackBuilder, detector, part(ActsPropagator, detector)), part(VertexFit)
         self.primary, self.secondary = part(PrimaryVertices, self.vertex_fit), part(SecondaryVertices, self.vertex_fit)
         self.scorer = None if scorer is None else TrackScorer(**scorer)
+        self.calibration = None if calibration is None else Calibration(**calibration)
 
     @staticmethod
     def setting_names():
         """The settings HybridVertexHead takes: its own and those of its parts (_PARTS)."""
-        return frozenset({"find_secondary", "refit_pv", "scorer"}).union(*map(_setting_names, _PARTS))
+        return frozenset({"find_secondary", "refit_pv", "scorer", "calibration"}).union(*map(_setting_names, _PARTS))
 
     def track_settings(self):
         """What the fit's tracks depend on besides the track finder: their settings {name: value} (the Detector's, the
@@ -159,7 +164,7 @@ class HybridVertexHead(nn.Module):
                 acts_failed (B, T) with use_acts: usable by the hit fit, lost by ACTS;
                 acts_refit_failed (B, T) with the Kalman refit: usable by the hit fit, propagated from its state (refit failed);
                 track_covariance (B, T, 6, 6): the ACTS perigee covariance (mm), with use_acts (x
-                acts_kalman_fallback_covariance_scale where the refit failed) or as given.
+                acts_kalman_fallback_covariance_scale where the refit failed) or as given, without the calibration.
                 With find_secondary: sv_estimate (B, K, 3), sv_covariance (B, K, 3, 3), sv_is_valid, sv_chi2,
                 sv_chi2_per_dof, sv_displacement (decay length, cm), sv_decay_length_significance, sv_dira (cosine
                 of the angle between the flight path and the momentum), sv_pair_dca (the seed pair's), sv_n_tracks
@@ -184,6 +189,8 @@ class HybridVertexHead(nn.Module):
     def from_tracks(self, tracks, inputs, track_features=None):
         """forward's outputs from TrackBuilder's two dicts: tracks (outputs, passed on) and inputs (the vertex fit's; its
         track_covariance is optional: without it, tracks not in the fit have no track_chi2)."""
+        if self.calibration is not None:
+            tracks, inputs = self.calibration.move_tracks(tracks, inputs)
         if self.scorer is not None:
             inputs = self.apply_scorer(inputs, track_features)
             k = inputs["log_k"].exp()
