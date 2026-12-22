@@ -1,0 +1,125 @@
+"""
+scores.py: the numbers a vertex head is judged by, from its outputs and the truth: a record of plain arrays per event
+(event_record), and scores, paired comparisons and pulls of records. NumPy only.
+"""
+import numpy as np
+
+_SV_KEYS = ("sv_event", "sv_length_residual", "sv_length_sigma")        # one entry per real SV, the others per event
+
+
+def event_record(out, truth):
+    """
+    The record of a batch of B events (dict of arrays).
+
+    Args:
+        out: a vertex head's outputs (HybridVertexHead.forward's keys).
+        truth: vertices (B, V, 3) cm the true primary vertices, the PV first (NaN: none); track_sv (B, T) each track's
+            true SV (-1: none); sv_position (B, S, 3) cm.
+
+    Returns, per event: true_z (cm), has_pv, reco_z and sigma_z (NaN: no PV found), n_input_tracks, n_sv_true,
+    n_sv_real (the true SVs found: a reconstructed one has >= 2 of its tracks), n_sv_fake (the other reconstructed SVs,
+    also a second one on the same true SV); per real SV: sv_event, sv_length_residual (reconstructed - true decay length,
+    cm; NaN without a true PV), sv_length_sigma (its stated error).
+    """
+    a = lambda t: t.detach().cpu().numpy()  # noqa: E731
+    vertices, sv_position = a(truth["vertices"]).astype(float), a(truth["sv_position"]).astype(float)
+    n_events, found = len(vertices), a(out["fit_is_valid"])
+    pv = vertices[:, 0] if vertices.shape[1] else np.full((n_events, 3), np.nan)
+    record = {
+        "true_z": pv[:, 2], "has_pv": np.isfinite(pv).all(-1),
+        "reco_z": np.where(found, a(out["vertex_estimate"])[:, 2], np.nan),
+        "sigma_z": np.where(found, np.sqrt(a(out["vertex_covariance"])[:, 2, 2]), np.nan),
+        "n_input_tracks": a(out["track_input_mask"]).sum(-1), "n_sv_true": np.isfinite(sv_position).all(-1).sum(-1)}
+    valid, members, track_sv = a(out["sv_is_valid"]), a(out["sv_track_mask"]), a(truth["track_sv"])
+    # tracks each reconstructed SV (K) shares with each true one (S)
+    shared = (members[:, :, None] & (track_sv[:, None, None] == np.arange(sv_position.shape[1])[:, None])).sum(-1)
+    shared = np.where(valid[..., None], shared, 0)
+    real = np.zeros_like(valid)
+    if shared.shape[2]:
+        match = shared.argmax(-1)
+        real = valid & (shared.max(-1) >= 2)
+        # one reconstructed SV per true one: the first
+        real &= ~((match[:, :, None] == match[:, None]) & real[:, None] & np.tri(valid.shape[1], k=-1, dtype=bool)).any(-1)
+    record.update(n_sv_real=real.sum(-1), n_sv_fake=(valid & ~real).sum(-1))
+    event, slot = real.nonzero()
+    length = a(out["sv_displacement"])[event, slot]
+    true_length = np.linalg.norm(sv_position[event, match[event, slot]] - pv[event], axis=-1) if len(event) else length
+    return {**record, "sv_event": event, "sv_length_residual": length - true_length,
+            "sv_length_sigma": length / a(out["sv_decay_length_significance"])[event, slot]}
+
+
+def concat_records(records):
+    """The records of successive batches as one."""
+    first = np.cumsum([0] + [len(r["true_z"]) for r in records])
+    joined = {key: np.concatenate([r[key] for r in records]) for key in records[0]}
+    joined["sv_event"] = np.concatenate([r["sv_event"] + n for r, n in zip(records, first, strict=False)])
+    return joined
+
+
+def _take(record, events):
+    """The record of the events (indices; repeats allowed), their SVs with them."""
+    start = np.searchsorted(record["sv_event"], events)
+    count = np.searchsorted(record["sv_event"], events, side="right") - start
+    at = np.repeat(start - np.cumsum(count) + count, count) + np.arange(count.sum())
+    taken = {key: value[at if key in _SV_KEYS else events] for key, value in record.items()}
+    taken["sv_event"] = np.repeat(np.arange(len(events)), count)
+    return taken
+
+
+def select(record, first=0, last=None):
+    """The record of the events first to last (excluded; None: the end)."""
+    return _take(record, np.arange(len(record["true_z"]))[first:last])
+
+
+def score(record, window=0.25):
+    """The share of the events with a true PV whose reconstructed z is within window (cm) of it (a missed PV is not),
+    and its error (NaN without events)."""
+    good = (np.abs(record["reco_z"] - record["true_z"]) < window)[record["has_pv"]]
+    if not len(good):
+        return np.nan, np.nan
+    return good.mean(), np.sqrt(good.mean() * (1 - good.mean()) / len(good))
+
+
+def paired(record_a, record_b, statistic, samples=1000, seed=0):
+    """statistic(record_b) - statistic(record_a) and its error, from samples bootstrap draws of the events both records
+    hold (in the same order: else ValueError)."""
+    n = len(record_a["true_z"])
+    if n != len(record_b["true_z"]) or not (np.array_equal(record_a["true_z"], record_b["true_z"], equal_nan=True)
+                                            and np.array_equal(record_a["has_pv"], record_b["has_pv"])):
+        raise ValueError("the two records do not hold the same events")
+    rng, differences = np.random.default_rng(seed), []
+    for _ in range(samples):
+        events = rng.integers(n, size=n)
+        differences.append(statistic(_take(record_b, events)) - statistic(_take(record_a, events)))
+    differences = np.array(differences)[np.isfinite(differences)]
+    return statistic(record_b) - statistic(record_a), differences.std() if len(differences) > 1 else np.nan
+
+
+def pull_spread(residual, sigma):
+    """The outlier-resistant spread of residual / sigma (1.4826 x the median absolute deviation from the median; 1 for
+    honest errors), and its error for Gaussian pulls (NaN with fewer than two)."""
+    pull = residual / sigma
+    pull = pull[np.isfinite(pull)]
+    if len(pull) < 2:
+        return np.nan, np.nan
+    spread = 1.4826 * np.median(np.abs(pull - np.median(pull)))
+    return spread, 1.166 * spread / np.sqrt(len(pull))
+
+
+def summary(record, window=0.25):
+    """The record's scores as text lines."""
+    has_pv = record["has_pv"]
+    dz = (record["reco_z"] - record["true_z"])[has_pv]
+    missed, few = np.isnan(dz), record["n_input_tracks"][has_pv] < 2
+    share = lambda mask: f"{100 * mask.mean():.1f}%" if len(mask) else "-"  # noqa: E731
+    at = np.nanpercentile(np.abs(dz), [50, 68, 90]) if (~missed).any() else [np.nan] * 3
+    real, fake, true = (record[key].sum() for key in ("n_sv_real", "n_sv_fake", "n_sv_true"))
+    number = lambda pair, scale=1: f"{scale * pair[0]:.3g} +- {scale * pair[1]:.2g}"  # noqa: E731
+    return [
+        f"events {len(has_pv)}, with a true PV {has_pv.sum()}",
+        f"PV within {window} cm in z: {number(score(record, window), 100)}%",
+        f"PV found: {share(~missed)}; of the missed, with fewer than 2 input tracks: {share(few[missed])}",
+        f"PV |dz| of those found: median {at[0]:.4f}, 68% {at[1]:.4f}, 90% {at[2]:.4f} cm",
+        f"PV z pull spread: {number(pull_spread(dz, record['sigma_z'][has_pv]))}",
+        f"SVs: {real} real (of {true} true), {fake} fake",
+        f"SV decay length pull spread: {number(pull_spread(record['sv_length_residual'], record['sv_length_sigma']))}"]
