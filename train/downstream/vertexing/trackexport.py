@@ -14,6 +14,8 @@ import torch
 from .tracks import STAND_IN_PERIGEE
 
 FORMAT = 1                  # raised when the stored values change their meaning
+# a fingerprint's settings that say which events, not how their tracks are made
+DATA_SETTINGS = ("split", "data_root", "dataset_events", "events", "truth_radius", "alter", "alter_hits", "alter_seed")
 _NAN3 = (math.nan,) * 3
 # what is stored, with the stand-in of a batch's unused slots: per track TrackBuilder's (inputs) and its truth,
 # per event the true vertices

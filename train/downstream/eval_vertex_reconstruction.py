@@ -13,7 +13,8 @@ Methods: --vertex_method hybrid pure runs both on the same events (pure: --pure_
 printed and logged unless --no_residual_table.
 Outputs in <root_dir>/<backbone checkpoint>/<track-head checkpoint>/ (name: vertex_eval_e<events>_<N>):
 data/<name>_per_point_data.csv, logs/<name>.log (parameters, metrics) and metrics/<name>.json (inputs, track
-settings, metrics).
+settings, metrics); with --save_events metrics/<name>_events.npz (hybrid's scores per event, for score_vertices.py).
+A trained track scorer for the hybrid: --track_scorer.
 --no_output writes nothing.
 """
 import argparse
@@ -32,10 +33,9 @@ DEFAULT_CONFIG = "mamba_5m_downstream"
 DEFAULT_TRACK_CONFIG = "d9_m1_k30_p20"    # train_track_finding.py's name for the same backbone
 
 
-def main():
-    parser = argparse.ArgumentParser(
-        description="Evaluation script for the vertex reconstruction downstream task"
-    )
+def make_parser(description):
+    """The options of the evaluation (and of export_vertex_tracks.py, which adds its own)."""
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument(
         "--yaml_config",
         type=str,
@@ -225,6 +225,25 @@ def main():
              "weights, gates and fallback scale (default: the untrained hybrid)",
     )
     parser.add_argument(
+        "--track_scorer",
+        type=str,
+        default=None,
+        help="Trained track scorer for the hybrid (train_track_scorer.py), trained on tracks of the same checkpoints and "
+             "detector file",
+    )
+    parser.add_argument(
+        "--beam_spot",
+        action="store_true",
+        default=None,
+        help="Constrain the hybrid's primary vertices to the detector file's beam spot (default: the track scorer's "
+             "setting, else off)",
+    )
+    parser.add_argument(
+        "--save_events",
+        action="store_true",
+        help="Print the hybrid's scores and save them per event (metrics/<name>_events.npz)",
+    )
+    parser.add_argument(
         "--no_residual_table",
         action="store_true",
         help="Do not print or log the per-method PV residual table (median, 68%%, 90%%)",
@@ -236,7 +255,11 @@ def main():
         help="YAML file of this script's options (keys = option names without --, e.g. scripts/configs/vertex_m5_gpuserver0.yaml); "
              "command-line options override it, relative paths are relative to the file",
     )
-    # a run file sets the defaults; anything given on the command line still wins
+    return parser
+
+
+def parse_args(parser):
+    """The options, checked: a run file (--run_config) sets the defaults, the command line wins."""
     run_config = parser.parse_known_args()[0].run_config
     if run_config:
         import yaml
@@ -248,7 +271,7 @@ def main():
             sys.exit(f"{run_config}: unknown option(s) {unknown}; valid: {sorted(known - {'help', 'run_config'})}")
         base = os.path.dirname(os.path.abspath(run_config))
         path_keys = {"yaml_config", "pretrained_ckpt", "checkpoint", "checkpoint_dir", "pure_checkpoint", "vertex_checkpoint",
-                     "csv_output_path", "data_root_test", "root_dir", "detector"}
+                     "track_scorer", "csv_output_path", "data_root_test", "root_dir", "detector"}
         # each value converted as the command line would be (e.g. run_num: 2 -> "2"; a list: each entry)
         types = {a.dest: a.type for a in parser._actions if a.type is not None}
         run = {k: v if k not in types or v is None else [types[k](x) for x in v] if isinstance(v, list)
@@ -270,6 +293,17 @@ def main():
         parser.error(f"--vertex_checkpoint needs --vertex_method hybrid and an existing file: {args.vertex_checkpoint}")
     if pure and not args.usepretrain:
         parser.error("--vertex_method pure needs the backbone features (not --no-pretrain)")
+    if args.track_scorer and not (hybrid and os.path.isfile(args.track_scorer) and not args.vertex_checkpoint):
+        parser.error("--track_scorer needs --vertex_method hybrid, an existing file and no --vertex_checkpoint: "
+                     f"{args.track_scorer}")
+    if args.save_events and (args.no_output or not hybrid):
+        parser.error("--save_events needs --vertex_method hybrid and output files (not --no_output)")
+    return args
+
+
+def launch(args):
+    """The trainer, launched (backbone and test loader) for the options, and the track-head checkpoint's path."""
+    hybrid, pure = "hybrid" in args.vertex_method, "pure" in args.vertex_method
 
     # Prepare hyperparameters
     params = YParams(os.path.abspath(args.yaml_config), args.config)
@@ -304,7 +338,7 @@ def main():
     # the run's settings, through params[...] so the run log records them (None: the model YAML's or the default)
     for key, value in (("batch_size", args.eval_batch_size), ("valid_batch_size", args.eval_batch_size),
                        ("vertex_Bz", args.bz), ("vertex_chunk_events", args.vertex_chunk_events),
-                       ("vertex_device", args.vertex_device),
+                       ("vertex_device", args.vertex_device), ("vertex_beam_spot", args.beam_spot),
                        ("vertex_detector", args.detector and os.path.abspath(args.detector)),
                        ("truth_radius", args.truth_radius), ("no_output", args.no_output),
                        ("vertex_method", args.vertex_method), ("residual_table", not args.no_residual_table)):
@@ -316,7 +350,6 @@ def main():
     if pure:
         print(f"[vertex] pure head: {args.pure_checkpoint}")
 
-    # Launch and run inference
     trainer = DownstreamTrainer(params, args)
     if args.combine_weights:
         w = [float(x) for x in args.combine_weights.split(',')]
@@ -330,6 +363,12 @@ def main():
         trainer.eval_combine_weights = w       # so the backbone stack is collapsed the same way
         print(f'[eval] layer-combined head: {[round(x,4) for x in w]}')
     trainer.launch(train=False)
+    return trainer, checkpoint_path
+
+
+def main():
+    args = parse_args(make_parser("Evaluation script for the vertex reconstruction downstream task"))
+    trainer, checkpoint_path = launch(args)
     trainer.inference(
         checkpoint_path=checkpoint_path,
         max_events=args.max_eval_events,
@@ -338,6 +377,8 @@ def main():
         csv_output_path=args.csv_output_path,
         pure_checkpoint_path=args.pure_checkpoint,
         vertex_checkpoint_path=args.vertex_checkpoint,
+        track_scorer_path=args.track_scorer,
+        save_events=args.save_events,
     )
     trainer.cleanup()
 

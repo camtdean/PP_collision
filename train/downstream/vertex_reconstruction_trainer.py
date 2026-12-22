@@ -3,8 +3,8 @@ vertex_reconstruction_trainer.py: HybridVertexHead after a trained track-finding
 
     frozen backbone -> frozen track finder -> HybridVertexHead (PV + SVs)
 
-Entry point: inference() (eval_vertex_reconstruction.py); train() is a phase-2 hook. Truth is used only for
-scoring. Per-point CSV: track finding's columns (vtx_*: truth production vertex), reco_vtx_* (reconstructed PV)
+Entry points: inference() (eval_vertex_reconstruction.py), export_tracks() (export_vertex_tracks.py: the vertex fit's
+tracks, for the training of a TrackScorer), train(). Truth is used only for scoring and training. Per-point CSV: track finding's columns (vtx_*: truth production vertex), reco_vtx_* (reconstructed PV)
 and test_* truth columns.
 """
 
@@ -45,6 +45,9 @@ from loss import (
 from trackinghead import MambaAttentionHead
 from vertexing import HybridVertexHead
 from vertexing.purevertexhead import PureVertexHead, PureVertexing
+from vertexing.scores import concat_records, event_record, summary
+from vertexing.trackexport import DATA_SETTINGS, TrackExportWriter, check_fingerprint, make_fingerprint
+from vertexing.variation import alter_hits, alteration
 
 from fm4npp.datasets.dataset import get_data_loader
 from fm4npp.models.linformer_gpt import LinformerGPT
@@ -614,7 +617,7 @@ class DownstreamTrainer():
                 out = self.down_model(grouped, self._layer_features(pre_embed), pretrain=True, padding_mask=mask)
             vertex, valid, _ = self._vertex_head_chunk([{"mask": mask, "grouped": grouped,
                                                          "class_probs": out["class_probs"],
-                                                         "mask_probs": out["mask_probs"]}])[0]
+                                                         "mask_probs": out["mask_probs"]}])[0][0]
             ok, target = valid & truth["vertex_valid"].cpu(), truth["vertex_target"].cpu().to(vertex.dtype)
             loss = vertex_reg_loss(vertex, target, ok)["loss"]
             results["hybrid"] = (loss, {"loss_l1": loss.item()}, (vertex - target)[ok].norm(dim=-1).detach(), n_true)
@@ -941,6 +944,7 @@ class DownstreamTrainer():
             num_prototypes=self.params.max_gt_classes,
             embed_method=getattr(self.params, "embed_method", "add")).to(self.device)
 
+        self.track_ckpt = track_ckpt
         # strict: a mismatched checkpoint raises instead of half-loading
         self.down_model.load_state_dict(self._load_checkpoint_state(track_ckpt, "model_state_dict")[1])
         self.down_model.eval()
@@ -958,41 +962,111 @@ class DownstreamTrainer():
 
     def _vertex_head_chunk(self, records):
         """
-        HybridVertexHead once over several loader batches, padded to a common size; returns each batch's
+        HybridVertexHead once over several loader batches (vertexing.head_inputs), on vertex_device. Returns each batch's
         (vertex_estimate, fit_is_valid, per event: usable, acts_failed, acts_refit_failed (0 without) track counts and
-        vertex_from_fallback). Each event keeps only the track slots HybridVertexHead can fit, those at least
-        min_hits real hits are assigned to (vertexing.assign_hits), and the hits of the others stay unassigned: the
-        same result, without the track head's mostly empty max_gt_classes slots. HybridVertexHead runs on vertex_device;
-        the results come back to the CPU.
+        vertex_from_fallback), on the CPU; and the whole chunk's inputs and outputs.
         """
-        events = []
-        for r in records:
-            for e in range(r["mask"].shape[0]):
-                probs, real = r["mask_probs"][e].float(), r["mask"][e]
-                best, assigned = vertexing.assign_hits(probs, real)
-                keep = torch.bincount(best[assigned], minlength=probs.shape[-1]) >= self.vertex_head.tracks.min_hits
-                slots = keep.nonzero(as_tuple=True)[0]
-                probs = probs * keep[best].unsqueeze(-1)    # hits on the other slots: unassigned
-                events.append((r["class_probs"][e, slots].float(), probs[:, slots], r["grouped"][e], real))
-        n_hits = max(len(real) for *_, real in events)
-        n_tracks = max(1, max(len(c) for c, *_ in events))
-        pad = lambda t, dims, value=0.0: torch.nn.functional.pad(t, dims, value=value)  # noqa: E731
-        d = self.vertex_device
-        result = self.vertex_head(
-            class_probs=torch.stack([pad(c, (0, 0, 0, n_tracks - len(c))) for c, *_ in events]).to(d),
-            mask_probs=torch.stack([pad(m, (0, n_tracks - m.shape[1], 0, n_hits - m.shape[0])) for _, m, *_ in events]).to(d),
-            points=torch.stack([pad(p, (0, 0, 0, n_hits - len(p))) for *_, p, _ in events]).to(d),
-            padding_mask=torch.stack([pad(real, (0, n_hits - len(real)), value=False) for *_, real in events]).to(d))
+        inputs = vertexing.head_inputs(records, self.vertex_head.tracks.min_hits)
+        result = self.vertex_head(**{key: value.to(self.vertex_device) for key, value in inputs.items()})
         sizes = [r["mask"].shape[0] for r in records]
         zeros = torch.zeros_like(result["track_quality_mask"])
         counts = torch.stack([result.get(k, zeros).sum(dim=-1) for k in ("track_quality_mask", "acts_failed",
                                                                           "acts_refit_failed")]
                              + [result["vertex_from_fallback"].to(zeros.dtype)], dim=-1)
         return list(zip(result["vertex_estimate"].cpu().split(sizes), result["fit_is_valid"].cpu().split(sizes),
-                        counts.cpu().split(sizes), strict=True))
+                        counts.cpu().split(sizes), strict=True)), inputs, result
+
+    # ------------------------------------------------------------------------------------------
+    # TrackScorer: the track export it trains on, and a trained one in the evaluation
+    # ------------------------------------------------------------------------------------------
+
+    def _track_fingerprint(self, track_ckpt, **data):
+        """make_fingerprint of the vertex fit's tracks (after setup_vertexing): checkpoints, detector file, ACTS inputs
+        and track settings; data: DATA_SETTINGS."""
+        settings, files = self.vertex_head.track_settings()
+        settings["track_head_layer_weights"] = getattr(self, "eval_combine_weights", None)
+        return make_fingerprint(
+            {"backbone": self.params.pretrained_ckpt, "track_head": track_ckpt,
+             "detector": getattr(self.params, "vertex_detector", None),
+             "acts_worker": vertexing.acts.ACTS_WORKER_SCRIPT if settings["use_acts"] else None, **files}, {**settings, **data})
+
+    def _export_loader(self, split, first, events, batch_size):
+        """The dataset of split (train or test) and a loader of its events first to first + events, in order."""
+        params = copy.copy(self.params)
+        # the training set is filtered in order: its first events are the same whatever its limit
+        params.limit_data, params.limit_size = True, first + events if split == "train" else 1
+        train, _, test, _ = get_data_loader(params, False)
+        loader = {"train": train, "test": test}[split]
+        dataset = loader.dataset
+        if first < 0 or events < 1 or first + events > len(dataset):
+            raise ValueError(f"events {first} to {first + events} of the {split} set, which has {len(dataset)}")
+        dataset.return_reg = True
+        return dataset, torch.utils.data.DataLoader(
+            torch.utils.data.Subset(dataset, range(first, first + events)), batch_size=batch_size, shuffle=False,
+            num_workers=self.params.num_data_workers, pin_memory=torch.cuda.is_available(), collate_fn=loader.collate_fn)
+
+    @torch.no_grad()
+    def export_tracks(self, split, first, events, path, batch_size, alter="none", alter_seed=0, **sizes):
+        """
+        Writes the vertex fit's tracks of a split's (train or test) events first to first + events, with their truth and
+        backbone features (vertexing.pool_features), to the new folder path (TrackExportWriter); after setup_vertexing.
+
+        Args:
+            batch_size: events per backbone call.
+            alter, sizes: the hits altered before the backbone (variation.alteration: its kind and settings), the truth
+                moved with the beam; alter_seed: its random numbers' (they also depend on batch_size).
+        """
+        if self.vertex_methods != ["hybrid"] or self.vertex_head.scorer is not None or self.vertex_head.tracks.learn_weights:
+            raise ValueError("the export is of the untrained hybrid's tracks: vertex_method hybrid, no scorer, no learn_weights")
+        hits = alteration(alter, self.vertex_head.tracks.detector, **sizes)
+        dataset, loader = self._export_loader(split, first, events, batch_size)
+        root = self.params.data_root if split == "train" else self.params.data_root_test
+        writer = TrackExportWriter(path, self._track_fingerprint(
+            self.track_ckpt, split=split, data_root=os.path.abspath(root), dataset_events=len(dataset.memmap_feature),
+            events=[first, first + events], truth_radius=self.params.truth_radius, alter=alter, alter_hits=hits,
+            alter_seed=alter_seed if hits else None), events, self.params.embed_dim)
+
+        def finish(records):
+            """The tracks of these batches (the background thread)."""
+            t0 = time.perf_counter()
+            for r in records:
+                r["truth"] = self._truth_labels(r["reg"], r["label"], r["mask"])
+            inputs = vertexing.head_inputs(records, self.vertex_head.tracks.min_hits)
+            truth = vertexing.batch_truth(inputs, records)
+            t1 = time.perf_counter()
+            features = inputs.pop("track_features")
+            tracks = self.vertex_head.tracks(**{key: value.to(self.vertex_device) for key, value in inputs.items()})[1]
+            t2 = time.perf_counter()
+            writer.add({key: value.cpu() for key, value in tracks.items()}, features, truth)
+            for stage, seconds in (("truth", t1 - t0), ("tracks", t2 - t1), ("write", time.perf_counter() - t2)):
+                timing[stage] += seconds
+
+        timing = dict.fromkeys(("data", "backbone", "track_head", "to_cpu", "waiting", "truth", "tracks", "write"), 0.0)
+        generator = torch.Generator().manual_seed(alter_seed)
+        self._run_frozen(loader, finish, timing, track_features=True, alter=lambda *batch: self._altered(
+            *batch, generator, hits) if hits else batch)
+        writer.close()
+        print("[export] ms/event: " + "  ".join(f"{k} {v / events * 1e3:.1f}" for k, v in timing.items()))
+
+    def _altered(self, grouped, label, reg, mask, generator, hits):
+        """A loader batch with alter_hits's settings hits: the hits, and their truth with them."""
+        grouped, mask, kept = alter_hits(grouped, mask, self.vertex_head.tracks.detector.normalization, generator=generator,
+                                         pad_value=PAD_VALUE, **hits)
+        label, reg = label.gather(1, kept), reg.gather(1, kept.unsqueeze(-1).expand(-1, -1, reg.shape[-1])).clone()
+        reg[..., 3:5] += reg.new_tensor(hits.get("beam_shift", (0.0, 0.0)))
+        return grouped, label, reg, mask
+
+    def _load_track_scorer(self, path):
+        """A trained TrackScorer's file (train_track_scorer.py), its settings set in params (vertex_<name>, where not
+        set yet) for setup_vertexing."""
+        saved = torch.load(path, map_location="cpu", weights_only=True)
+        for name, value in {**saved["head_settings"], "scorer": saved["scorer"]}.items():
+            if getattr(self.params, "vertex_" + name, None) is None:
+                self.params["vertex_" + name] = value
+        return saved
 
     def inference(self, checkpoint_path, max_events=None, pretrain=True, save_csv=False, csv_output_path=None,
-                  pure_checkpoint_path=None, vertex_checkpoint_path=None):
+                  pure_checkpoint_path=None, vertex_checkpoint_path=None, track_scorer_path=None, save_events=False):
         """
         Sets up each of vertex_methods (hybrid: setup_vertexing; pure: PureVertexing with the checkpoint's
         settings and weights), then run_vertexing over at most max_events (None: all). Per method: the metrics
@@ -1005,7 +1079,10 @@ class DownstreamTrainer():
         Args:
             checkpoint_path: track-head checkpoint (hybrid); pure_checkpoint_path: PureVertexHead checkpoint
             (pure); vertex_checkpoint_path: trained HybridVertexHead checkpoint (hybrid, then built with learn_weights;
-            None: the untrained hybrid); pretrain: backbone features (True) or raw points; save_csv, csv_output_path: the CSVs.
+            None: the untrained hybrid); track_scorer_path: a trained TrackScorer for the hybrid (instead; ValueError
+            when it was trained on tracks made otherwise); pretrain: backbone features (True) or raw points; save_csv,
+            csv_output_path: the CSVs; save_events: hybrid's scores per event (scores.event_record) printed and written
+            beside the metrics JSON as <name>_events.npz.
 
         Returns:
             run_vertexing's dict.
@@ -1016,7 +1093,11 @@ class DownstreamTrainer():
         if "hybrid" in self.vertex_methods:
             if vertex_checkpoint_path:
                 self.params["vertex_learn_weights"] = True
+            saved = self._load_track_scorer(track_scorer_path) if track_scorer_path else None
             self.setup_vertexing(checkpoint_path)
+            if saved:
+                check_fingerprint(saved["fingerprint"], self._track_fingerprint(checkpoint_path), ignore=DATA_SETTINGS)
+                self.vertex_head.scorer.load_state_dict(saved["state_dict"])
             if vertex_checkpoint_path:
                 self.load_checkpoint(vertex_checkpoint_path, inference=True, method="hybrid")
         if "pure" in self.vertex_methods:
@@ -1026,7 +1107,7 @@ class DownstreamTrainer():
             self.setup_pure_vertexing(saved)
             self.load_checkpoint(pure_checkpoint_path, inference=True, method="pure")
             self.pure_vertex.eval()
-        results = self.run_vertexing(pretrain=pretrain, max_events=max_events, save_csv=save_csv)
+        results = self.run_vertexing(pretrain=pretrain, max_events=max_events, save_csv=save_csv, save_events=save_events)
         if self.world_rank == 0:
             for method, result in results.items():
                 if method != "hybrid":
@@ -1041,6 +1122,11 @@ class DownstreamTrainer():
                 table = residual_table(results)
                 print("\n".join("[vertex] " + line for line in table))
                 self.log_infile("\n".join(table))
+            if save_events and "hybrid" in results:
+                np.savez_compressed(path := os.path.splitext(self.metrics_path)[0] + "_events.npz", **results["hybrid"]["events"])
+                scores = summary(results["hybrid"]["events"])
+                print("\n".join("[vertex] " + line for line in [*scores, f"wrote {path}"]))
+                self.log_infile("\n".join(scores))
             if not getattr(self.params, "no_output", False):
                 record = {"config": self.config, "yaml_config": os.path.abspath(self.params._yaml_filename),
                           "pretrained_ckpt": self.params.pretrained_ckpt}
@@ -1049,6 +1135,8 @@ class DownstreamTrainer():
                                   track_fit_config=self.vertex_head.tracks.track_fit_config())
                     if vertex_checkpoint_path:
                         record.update(vertex_ckpt=os.path.abspath(vertex_checkpoint_path))
+                    if track_scorer_path:
+                        record.update(track_scorer=os.path.abspath(track_scorer_path))
                 if "pure" in results:
                     record.update(pure_ckpt=os.path.abspath(pure_checkpoint_path))
                 record["max_eval_events"] = max_events
@@ -1077,7 +1165,103 @@ class DownstreamTrainer():
         return torch.stack(pre_embed) if weights is None else self._layer_features(pre_embed, weights)
 
     @torch.no_grad()
-    def run_vertexing(self, pretrain=True, max_events=None, save_csv=False):
+    def _run_frozen(self, loader, finish, timing, max_events=None, pretrain=True, pure_probs=False, track_features=False,
+                    alter=None):
+        """
+        The frozen backbone, the track head and the pure head (as in vertex_methods) once per batch of loader, in full
+        fp32; finish(records), CPU copies of vertex_chunk_events events (default 32), runs in a background thread
+        while the GPU runs the next batches.
+
+        Args:
+            timing: the seconds busy with data, backbone, track_head, pure_head, to_cpu and waiting are added; and wall.
+            max_events: limit (None: all); pretrain: backbone features or raw points; pure_probs: keep the pure head's class
+                and mask probabilities; track_features: records get track_features (vertexing.pool_features).
+            alter: function of the batch's grouped, label, reg, mask, returning them changed.
+
+        A record: first_event, grouped (B, N, 4), label, reg, mask; hybrid: class_probs, mask_probs; pure: pure.
+        """
+        hybrid, pure = "hybrid" in self.vertex_methods, "pure" in self.vertex_methods
+        self.model.eval()
+        # full fp32: no TF32 in matrix multiplies or convolutions
+        torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
+        chunk_events = int(getattr(self.params, "vertex_chunk_events", None) or 32)
+        pending = []        # loader batches waiting for the background thread (CPU copies)
+        job = [None]
+        # the main loop's own stream only (HybridVertexHead runs on another)
+        sync = torch.cuda.current_stream().synchronize if torch.cuda.is_available() else (lambda: None)
+        clock = [time.perf_counter()]
+        start, n_seen = clock[0], 0
+
+        def lap(stage):
+            sync()
+            now = time.perf_counter()
+            timing[stage] += now - clock[0]
+            clock[0] = now
+
+        def flush():
+            """Hands the pending batches to the background thread once it has finished the previous chunk."""
+            if job[0] is not None:
+                job[0].result()
+                job[0] = None
+                lap("waiting")
+            if pending:
+                job[0] = pool.submit(torch.no_grad()(finish), list(pending))      # (grad mode is per thread)
+                pending.clear()
+
+        with ThreadPoolExecutor(max_workers=1) as pool:     # shut down on errors too
+            for batch in tqdm(loader):
+                if len(batch) != 4:
+                    raise RuntimeError("loader must yield (grouped, label, knearest, reg): the test set with "
+                                       "params.return_reg_test = True before launch(), a training set with its "
+                                       "dataset's return_reg = True")
+                grouped, label, _, reg = batch
+                if max_events:      # the last batch: only the events still wanted
+                    grouped, label, reg = (t[:max_events - n_seen] for t in (grouped, label, reg))
+                b, c = grouped.size(0), grouped.size(-1)
+                grouped = grouped.reshape(b, -1, c)
+                mask = grouped[..., 0] != PAD_VALUE
+                if alter is not None:
+                    grouped, label, reg, mask = alter(grouped, label, reg, mask)
+                inputs, input_mask = grouped.to(self.device), mask.to(self.device)
+                lap("data")
+
+                if pretrain:
+                    _, pre_embed, _ = self.model(inputs, return_z=True)
+                    lap("backbone")
+                record = {"first_event": n_seen, "grouped": grouped, "label": label, "reg": reg, "mask": mask}
+                if hybrid:
+                    out = (self.down_model(inputs, self._layer_features(pre_embed), pretrain=True,
+                                           padding_mask=input_mask) if pretrain
+                           else self.down_model(inputs, feature=None))
+                    if track_features:
+                        record["track_features"] = vertexing.pool_features(pre_embed, out["mask_probs"].float(), input_mask)
+                    lap("track_head")
+                if pure:
+                    outputs, raw = self.pure_vertex(inputs, self._pure_features(pre_embed), input_mask)
+                    lap("pure_head")
+
+                if hybrid:
+                    record.update(class_probs=out["class_probs"].cpu(), mask_probs=out["mask_probs"].cpu())
+                    if track_features:
+                        record["track_features"] = record["track_features"].cpu()
+                if pure:
+                    record["pure"] = (outputs["vertex_estimate"].cpu(), outputs["fit_is_valid"].cpu(),
+                                         *(raw[k].cpu() if pure_probs else None
+                                           for k in ("vertex_class_probs", "vertex_mask_probs")))
+                pending.append(record)
+                lap("to_cpu")
+                n_seen += b
+                last = bool(max_events) and n_seen >= max_events
+                if last or n_seen - pending[0]["first_event"] >= chunk_events:
+                    flush()
+                if last:
+                    break
+            flush()              # the loader ended with a partial chunk
+            flush()              # and waits for it
+        timing["wall"] = time.perf_counter() - start
+
+    @torch.no_grad()
+    def run_vertexing(self, pretrain=True, max_events=None, save_csv=False, save_events=False):
         """
         The backbone once per loader batch, then each of vertex_methods on it. hybrid: the track head per loader batch,
         HybridVertexHead per vertex_chunk_events events (default 32). pure: PureVertexing per loader batch. The truth
@@ -1086,29 +1270,24 @@ class DownstreamTrainer():
 
         Args:
             pretrain: backbone features (True) or raw points (hybrid only); max_events: limit (None: all); save_csv:
-            build the CSVs.
+            build the CSVs; save_events: hybrid's scores.event_record.
 
         Returns:
             dict vertex_method -> dict: metrics (incl. time_<stage>_ms_per_event), vertex_estimate, vertex_target
             (n, 3), fit_is_valid (n,) (the method's PV is valid and the truth PV is defined), timing (seconds busy
-            per stage, shared; truth, vertex_head and csv overlap the others), per_point (with save_csv).
+            per stage, shared; truth, vertex_head and csv overlap the others), per_point (with save_csv), events (with
+            save_events).
         """
         methods = self.vertex_methods
         hybrid, pure = "hybrid" in methods, "pure" in methods
         if pure and not pretrain:
             raise ValueError("vertex_method pure needs the backbone features (pretrain=True)")
-        self.model.eval()
-        # full fp32: no TF32 in matrix multiplies or convolutions
-        torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False
+        scorer = self.vertex_head.scorer if hybrid else None
         est, reco_valid, per_point = ({m: [] for m in methods} for _ in range(3))
-        tgt, truth_valid, track_counts = [], [], []
-        chunk_events = int(getattr(self.params, "vertex_chunk_events", None) or 32)
-        pending = []        # loader batches waiting for the background thread (CPU copies)
-        job = [None]
+        tgt, truth_valid, track_counts, events = [], [], [], []
         # HybridVertexHead on the GPU queues on its own stream, so the main loop's syncs and copies do not wait for it
         stream = torch.cuda.Stream(self.vertex_device) if hybrid and self.vertex_device.type == "cuda" else None
 
-        @torch.no_grad()        # grad mode is per thread: this one runs in the pool
         def finish(records):
             """Truth labels and HybridVertexHead over these batches, then each method's metrics inputs and CSV rows (the
             background thread)."""
@@ -1118,8 +1297,10 @@ class DownstreamTrainer():
             t1 = time.perf_counter()
             if hybrid:
                 with torch.cuda.stream(stream) if stream is not None else nullcontext():
-                    fitted = self._vertex_head_chunk(records)
+                    fitted, inputs, fit = self._vertex_head_chunk(records)
             t2 = time.perf_counter()
+            if hybrid and save_events:
+                events.append(event_record(fit, vertexing.batch_truth(inputs, records)))
             for i, r in enumerate(records):
                 # per method: the PV, its validity, the class and mask probabilities of the CSV's assignment
                 found = {}
@@ -1143,76 +1324,13 @@ class DownstreamTrainer():
                 timing["vertex_head"] += t2 - t1
             timing["csv"] += time.perf_counter() - t2
 
-        def flush():
-            """Hands the pending batches to the background thread once it has finished the previous chunk."""
-            if job[0] is not None:
-                job[0].result()
-                job[0] = None
-                lap("waiting")
-            if pending:
-                job[0] = pool.submit(finish, list(pending))
-                pending.clear()
-
         stages = (("data", "backbone") + ("track_head",) * hybrid + ("pure_head",) * pure
                   + ("to_cpu", "waiting", "truth") + ("vertex_head",) * hybrid + ("csv",))
         timing = dict.fromkeys(stages, 0.0)
         vertexing.ACTS_TIMING.update(start_s=0.0, propagate_s=0.0, states=0, restarts=0)
-        # the main loop's own stream only (HybridVertexHead runs on another)
-        sync = torch.cuda.current_stream().synchronize if torch.cuda.is_available() else (lambda: None)
-        clock = [time.perf_counter()]
-        start, n_seen = clock[0], 0
-
-        def lap(stage):
-            sync()
-            now = time.perf_counter()
-            timing[stage] += now - clock[0]
-            clock[0] = now
-
-        with ThreadPoolExecutor(max_workers=1) as pool:     # shut down on errors too
-            for batch in tqdm(self.val_data_loader):
-                if len(batch) != 4:
-                    raise RuntimeError("loader must yield (grouped, label, knearest, reg): the test set with "
-                                       "params.return_reg_test = True before launch(), a training set with its "
-                                       "dataset's return_reg = True")
-                grouped, label, _, reg = batch
-                if max_events:      # the last batch: only the events still wanted
-                    grouped, label, reg = (t[:max_events - n_seen] for t in (grouped, label, reg))
-                b, c = grouped.size(0), grouped.size(-1)
-                grouped = grouped.reshape(b, -1, c)
-                mask = grouped[..., 0] != PAD_VALUE
-                inputs, input_mask = grouped.to(self.device), mask.to(self.device)
-                lap("data")
-
-                if pretrain:
-                    _, pre_embed, _ = self.model(inputs, return_z=True)
-                    lap("backbone")
-                if hybrid:
-                    out = (self.down_model(inputs, self._layer_features(pre_embed), pretrain=True,
-                                           padding_mask=input_mask) if pretrain
-                           else self.down_model(inputs, feature=None))
-                    lap("track_head")
-                if pure:
-                    outputs, raw = self.pure_vertex(inputs, self._pure_features(pre_embed), input_mask)
-                    lap("pure_head")
-
-                record = {"first_event": n_seen, "grouped": grouped, "label": label, "reg": reg, "mask": mask}
-                if hybrid:
-                    record.update(class_probs=out["class_probs"].cpu(), mask_probs=out["mask_probs"].cpu())
-                if pure:
-                    record["pure"] = (outputs["vertex_estimate"].cpu(), outputs["fit_is_valid"].cpu(),
-                                         *(raw[k].cpu() if save_csv else None
-                                           for k in ("vertex_class_probs", "vertex_mask_probs")))
-                pending.append(record)
-                lap("to_cpu")
-                n_seen += b
-                last = bool(max_events) and n_seen >= max_events
-                if last or n_seen - pending[0]["first_event"] >= chunk_events:
-                    flush()
-                if last:
-                    break
-            flush()              # the loader ended with a partial chunk
-            flush()              # and waits for it
-        timing["wall"] = wall = time.perf_counter() - start
+        self._run_frozen(self.val_data_loader, finish, timing, max_events, pretrain, save_csv,
+                         track_features=scorer is not None and scorer.feature_dim > 0)
+        wall = timing["wall"]
 
         tgt, truth_valid = torch.cat(tgt), torch.cat(truth_valid)
         n_events = max(len(truth_valid), 1)
@@ -1247,6 +1365,8 @@ class DownstreamTrainer():
                                   for k, v in metrics.items() if not k.startswith("time_")))
             output[m] = {"metrics": metrics, "vertex_estimate": vertex.cpu(), "vertex_target": tgt.cpu(),
                          "fit_is_valid": ok.cpu(), "timing": timing}
+            if m == "hybrid" and save_events:
+                output[m]["events"] = concat_records(events)
             if save_csv:
                 output[m]["per_point"] = {k: np.concatenate([p[k] for p in per_point[m]]) for k in CSV_COLUMNS}
         if self.log_to_screen:

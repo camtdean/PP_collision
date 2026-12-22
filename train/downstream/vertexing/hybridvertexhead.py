@@ -26,6 +26,9 @@ from .vertexfit import VertexFit
 
 _PARTS = (Detector, ActsPropagator, TrackBuilder, VertexFit, PrimaryVertices, SecondaryVertices)
 
+# the settings that are input files of the tracks
+_TRACK_FILES = ("field_map", "acts_image", "acts_geometry", "acts_geometry_config", "acts_material_map")
+
 
 @functools.cache
 def _setting_names(part):
@@ -69,6 +72,13 @@ class HybridVertexHead(nn.Module):
     def setting_names():
         """The settings HybridVertexHead takes: its own and those of its parts (_PARTS)."""
         return frozenset({"find_secondary", "refit_pv", "scorer"}).union(*map(_setting_names, _PARTS))
+
+    def track_settings(self):
+        """What the fit's tracks depend on besides the track finder: their settings {name: value} (the Detector's, the
+        ActsPropagator's and the TrackBuilder's) and the files read for them {name: path or None}."""
+        settings = {name: getattr(part, name) for part in (self.tracks.detector, self.tracks.acts, self.tracks)
+                    for name in sorted(_setting_names(type(part))) if hasattr(part, name)}
+        return settings, {name: settings.pop(name) for name in _TRACK_FILES}
 
     @classmethod
     def from_detector(cls, path, **overrides):
