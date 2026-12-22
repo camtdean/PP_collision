@@ -117,12 +117,20 @@ class PrimaryVertices(nn.Module):
         The primary vertices of each event's tracks: the vertex states (B, K = max_vertices) and kept (B, K), the kept
         ones first, in the order found (the PV: slot 0), and step (B,): the fallback step that found them (0: as
         ACTS, -1: no vertex).
+
+        tracks may hold pv_score (B, T), each track's score (0..1) for coming from a primary vertex: a factor on its
+        membership of the vertices and on its weight in their fit and in the density seed. An event it leaves without
+        a vertex is searched again without it, first with the same preselection (step 1; the fallback_preselection
+        from step 2).
         """
-        state, kept = self._amvf(tracks, (self.tracks_max_z_interval, self.tracks_max_significance))
+        preselection = (self.tracks_max_z_interval, self.tracks_max_significance)
+        state, kept = self._amvf(tracks, preselection)
         step = torch.where(kept.any(dim=1), 0, -1)
-        for k, preselection in enumerate(
-                self.fallback_preselection if self.pv_fallback and not self.vertex_fit.hard_cuts else ()):
-            # events without a vertex (only those): searched again with a looser preselection
+        searches = self.fallback_preselection if self.pv_fallback and not self.vertex_fit.hard_cuts else ()
+        if "pv_score" in tracks:
+            tracks, searches = {k: v for k, v in tracks.items() if k != "pv_score"}, (preselection, *searches)
+        for k, preselection in enumerate(searches):
+            # events without a vertex (only those): searched again
             missing = (step < 0).nonzero().squeeze(1)
             if not len(missing):
                 break
@@ -136,15 +144,15 @@ class PrimaryVertices(nn.Module):
 
     def _links(self, seed, tracks, preselection):
         """Each track's membership (B, T) of a vertex seeded at seed (B, 3): |z0 - z_seed| and the impact significance
-        at the seed below preselection (z interval cm, significance) (soft); and the tracks transported to the seed
-        (_transport's)."""
+        at the seed below preselection (z interval cm, significance) (soft), x its pv_score; and the tracks transported
+        to the seed (_transport's)."""
         q, cov, pca = _transport(tracks["perigee"], tracks["covariance"], tracks["bz"], tracks["beam"],
                                  seed.nan_to_num().unsqueeze(1))
         significance = (q[..., 0] ** 2 / cov[..., 0, 0] + q[..., 1] ** 2 / cov[..., 1, 1]).clamp(min=1e-30).sqrt()
         dz = (tracks["perigee"][..., 1] - seed[:, 2:]).abs()
         return (_soft_below(dz, preselection[0], self.vertex_fit.width("cm"))
                 * _soft_below(significance, preselection[1], self.vertex_fit.width("sigma"))
-                * tracks["input"].to(dz.dtype)), q, cov, pca
+                * tracks["input"].to(dz.dtype) * tracks.get("pv_score", 1.0)), q, cov, pca
 
     def _amvf(self, tracks, preselection):
         """ACTS's AMVF over each event's input tracks (weight 0: not used) with the tracks' preselection (z interval
@@ -157,13 +165,14 @@ class PrimaryVertices(nn.Module):
         pool = tracks["input"].clone()
         alive = pool.sum(-1) >= 2
         events = torch.arange(n_events, device=track_weight.device)
+        score = tracks.get("pv_score", torch.ones_like(track_weight))
         prior_variance = ([self.beam_spot_sigma_xy ** 2] * 2 + [self.beam_spot_sigma_z ** 2]) if self.beam_spot else None
         for _ in range(n_tracks):                   # each pass takes >= 1 track from the pool of alive events
             alive = alive & ~kept.all(dim=1)
             if not alive.any():
                 break
             slot = (~kept).to(torch.int8).argmax(dim=1)
-            z = _density_seed(perigee[..., 0], perigee[..., 1], cov[..., :2, :2], track_weight * pool,
+            z = _density_seed(perigee[..., 0], perigee[..., 1], cov[..., :2, :2], track_weight * score * pool,
                               self.seed_d0_significance, self.seed_z0_significance)
             alive = alive & torch.isfinite(z)
             seed = torch.cat([tracks["beam"].expand(n_events, 2), z.nan_to_num().unsqueeze(-1)], -1)
@@ -186,7 +195,7 @@ class PrimaryVertices(nn.Module):
             # the new vertex's state (its prior: the beam spot, or the density seed, also where the seed moved)
             fresh = vertex_fit.new_vertices(seed[alive].unsqueeze(1), links[alive].unsqueeze(1), _events(tracks, alive),
                                             prior[alive].unsqueeze(1), transport=[v[alive].unsqueeze(1) for v in transport],
-                                            prior_variance=prior_variance)
+                                            prior_variance=prior_variance, score=score[alive].unsqueeze(1))
             for key, value in fresh.items():
                 state[key] = state[key].index_put((events[alive], slot[alive]), value[:, 0])
             # the vertices to fit: the new one and every kept vertex connected to it through shared tracks

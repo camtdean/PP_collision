@@ -82,13 +82,15 @@ class VertexFit(nn.Module):
     # Vertex states: (B, K) vertices, their tracks (B, K, T)
     # --------------------------------------------------------------------------------------------
 
-    def new_vertices(self, seeds, links, tracks, prior=None, guarded=False, transport=None, prior_variance=None):
+    def new_vertices(self, seeds, links, tracks, prior=None, guarded=False, transport=None, prior_variance=None,
+                     score=None):
         """
         Vertex states for seeds (B, K, 3) with link factors (B, K, T) (a track's membership, 0..1): the 3D impact
         parameters at the seed (for the compatibility), the tracks linearised at the seed, position = seed, the
         prior (default: the seed) with prior_variance (3,) cm^2 (x, y, z; default initial_variance on each axis);
         guarded: the guarded 3D impact point (_impact_3d);
-        transport: the tracks already transported to the seeds (_transport's, (B, K, T)).
+        transport: the tracks already transported to the seeds (_transport's, (B, K, T));
+        score: (B, K, T) a further factor on each track's weight in the vertex's fit (default 1).
         """
         perigee, cov, bz, beam = tracks["perigee"], tracks["covariance"], tracks["bz"], tracks["beam"]
         finite = seeds.nan_to_num()          # unused slots (NaN seeds) get finite stand-ins (weight 0)
@@ -103,6 +105,7 @@ class VertexFit(nn.Module):
                 "lin_point": finite, "links": links, "ip_loc": loc, "ip_axes": axes,
                 "ip_weight": torch.linalg.inv(J @ expand(cov) @ J.transpose(-1, -2)),
                 "prior_variance": variance, "covariance": torch.diag_embed(variance),
+                "score": torch.ones_like(links) if score is None else score,
                 "compatibility": torch.full_like(links, torch.inf), "weight": torch.zeros_like(links),
                 "chi2": seeds.new_zeros(seeds.shape[:2]), "ndf": seeds.new_full(seeds.shape[:2], -3.0),
                 **dict(zip(_LINEARISATION, (A, B, q_minus_c, G, *_project(A, B, G)), strict=True))}
@@ -117,7 +120,7 @@ class VertexFit(nn.Module):
         return {"seed": zeros(3) + torch.nan, "prior": zeros(3), "position": zeros(3), "lin_point": zeros(3),
                 "links": zeros(n_tracks), "ip_loc": zeros(n_tracks, 2), "ip_axes": zeros(n_tracks, 2, 3),
                 "ip_weight": eye(2, n_tracks), "prior_variance": zeros(3) + self.initial_variance,
-                "covariance": eye(3) * self.initial_variance,
+                "covariance": eye(3) * self.initial_variance, "score": zeros(n_tracks) + 1,
                 "compatibility": zeros(n_tracks) + torch.inf, "weight": zeros(n_tracks), "chi2": zeros(),
                 "ndf": zeros() - 3.0,
                 **dict(zip(_LINEARISATION, (A, B, zeros(n_tracks, 5), G, *_project(A, B, G)), strict=True))}
@@ -176,7 +179,7 @@ class VertexFit(nn.Module):
             state["lin_point"] = state["lin_point"].index_put((at[0][moved], at[1][moved]), old[moved])
             self._relinearise(state, (at[0][moved], at[1][moved]), tracks)
             fitted = {key: state[key][at] for key in ("seed", "prior", "prior_variance", "ip_loc", "ip_axes",
-                                                      "ip_weight", "A", "q_minus_c", "G_B", "AtG_B")}
+                                                      "ip_weight", "score", "A", "q_minus_c", "G_B", "AtG_B")}
             state["compatibility"] = state["compatibility"].index_put(at, self.compatibility(fitted, old))
             # weight = f exp(-chi2/2T) / (exp(-cut/2T) + sum over the track's vertices f_v exp(-chi2_v/2T))
             t2 = 2.0 * temperatures[min(iteration, len(temperatures) - 1)]
@@ -190,7 +193,7 @@ class VertexFit(nn.Module):
                                           state["weight"])
             weight = state["weight"][at]
             position, covariance, chi2, ndf = self._kalman(fitted, weight * (weight > self.fit_min_weight)
-                                                           * tracks["weight"][at[0]])
+                                                           * tracks["weight"][at[0]] * fitted["score"])
             for key, value in (("position", position), ("covariance", covariance), ("chi2", chi2), ("ndf", ndf)):
                 state[key] = state[key].index_put(at, value)
             d = (old - position).unsqueeze(-1)
