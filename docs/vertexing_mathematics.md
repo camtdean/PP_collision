@@ -385,13 +385,17 @@ features of a track are the mean over the backbone's layers and then over the tr
 float32, the fit in float64.
 
 **Where $p$ acts:** in the density seed, in a track's membership of a primary vertex, and on its weight in that vertex's fit
-(§10). It does not act on SVs: a decay product with a low $p$ keeps its full weight there. $k$ changes the covariance
-itself, so it acts everywhere.
+(§10). It does not act on SVs: a decay product with a low $p$ keeps its full weight there.
+
+**Where $k$ acts:** in everything that finds and fits the primary vertices, and in the reported `track_sigma`. The SVs (§12),
+also the test whether a track is displaced from the PV, use $C$ without $k$: with it, true SV tracks look compatible with the
+PV, and 35% of the real SVs were lost (9,417 simulated events), while their own $z_0$ errors got no better (pull spread 0.58
+with $k$, 0.68 without). A track in both a PV and an SV thus has two different $z_0$ errors.
 
 **Differs from ACTS:** ACTS has no learned track weights.
 
 **Sources** — Code: [trackscorer.py:TrackScorer](../train/downstream/vertexing/trackscorer.py#L11),
-[hybridvertexhead.py:HybridVertexHead.apply_scorer](../train/downstream/vertexing/hybridvertexhead.py#L177),
+[hybridvertexhead.py:HybridVertexHead.apply_scorer](../train/downstream/vertexing/hybridvertexhead.py#L178),
 [headinputs.py:pool_features](../train/downstream/vertexing/headinputs.py#L11).
 ACTS: none. Maths: —.
 
@@ -605,7 +609,7 @@ beam-spot constraint, as in ACTS's shipped AMVF: the prior is the seed with 1 cm
 [primaryvertex.py:PrimaryVertices._amvf](../train/downstream/vertexing/primaryvertex.py#L226),
 [primaryvertex.py:PrimaryVertices.forward](../train/downstream/vertexing/primaryvertex.py#L146) (fallback),
 [primaryvertex.py:PrimaryVertices._seed_and_prior](../train/downstream/vertexing/primaryvertex.py#L124) (beam spot),
-[primaryvertex.py:PrimaryVertices.average_vertices](../train/downstream/vertexing/primaryvertex.py#L189), [hybridvertexhead.py:HybridVertexHead._primary_outputs](../train/downstream/vertexing/hybridvertexhead.py#L249) (PV).
+[primaryvertex.py:PrimaryVertices.average_vertices](../train/downstream/vertexing/primaryvertex.py#L189), [hybridvertexhead.py:HybridVertexHead._primary_outputs](../train/downstream/vertexing/hybridvertexhead.py#L256) (PV).
 ACTS: [AdaptiveMultiVertexFinder.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/src/Vertexing/AdaptiveMultiVertexFinder.cpp)
 (`doSeeding`, `canRecoverFromNoCompatibleTracks`, `keepNewVertex`, `isMergedVertex`),
 [AdaptiveMultiVertexFinder.hpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/include/Acts/Vertexing/AdaptiveMultiVertexFinder.hpp),
@@ -704,11 +708,12 @@ Maths: decay-length significance and DIRA as in KFParticle [11]; vertex fit [1],
 In events with a PV and at least one SV, the PV and its SVs are fitted together (§9 with shared weights, each vertex
 keeping its own linked tracks). A track linked to both is shared by weight, which removes the SV's tracks' pull on
 the PV. The PV and the SV outputs (§12 step 5, measured from the refitted PV) are then taken from this refit; the SV
-selection is unchanged. Off with `refit_pv=False`.
+selection is unchanged. Off with `refit_pv=False`, and with a track scorer (§6.2): its PV and SV fits use different track errors,
+so the PV stays as found and the SVs are measured from it.
 
 **Differs from ACTS / sPHENIX:** neither refits the PV with the SVs; this step is ours.
 
-**Sources** — Code: [hybridvertexhead.py:HybridVertexHead._find_secondary](../train/downstream/vertexing/hybridvertexhead.py#L217).
+**Sources** — Code: [hybridvertexhead.py:HybridVertexHead._find_secondary](../train/downstream/vertexing/hybridvertexhead.py#L219).
 ACTS: [AdaptiveMultiVertexFitter.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/src/Vertexing/AdaptiveMultiVertexFitter.cpp)
 (the multi-vertex fit reused). Maths: [1].
 

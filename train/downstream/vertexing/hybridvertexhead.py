@@ -51,9 +51,9 @@ class HybridVertexHead(nn.Module):
     (self.tracks.acts), as keywords.
 
     Args:
-        find_secondary, refit_pv: SVs, and the PV refitted together with them (tracks shared).
+        find_secondary, refit_pv: SVs, and the PV refitted together with them (tracks shared; not with a scorer).
         scorer: TrackScorer's settings: a network (self.scorer) scores each track for coming from a primary vertex and
-            scales its z0 error; None: none.
+            scales its z0 error, the latter for the primary vertices only; None: none.
         calibration: Calibration's settings (self.calibration): the tracks' beam line and errors corrected before the scorer
             and the vertices; None: none.
     """
@@ -146,7 +146,8 @@ class HybridVertexHead(nn.Module):
 
         Returns:
             dict (the PV: AMVF's first vertex; with find_secondary and refit_pv, refitted together with the SVs where
-            the event has one, the SV outputs then from that refit and measured from the refitted PV):
+            the event has one, the SV outputs then from that refit and measured from the refitted PV; with a scorer
+            there is no refit, and the SVs' fits use the track errors without its k):
                 vertex_estimate (B, 3), chi_square, fit_is_valid (B,), vertex_covariance (B, 3, 3),
                 vertex_from_fallback (B,) found by a further search (the first kept none),
                 vertex_fallback_step (B,) which (0: the first, -1: none; PrimaryVertices.forward),
@@ -157,7 +158,7 @@ class HybridVertexHead(nn.Module):
                 track_primary_vertex (B, T) each track's vertex (-1: none).
                 track_parameters (B, T, 6) cm, track_position, track_direction (B, T, 3), track_weight,
                 track_quality_mask, track_input_mask (the vertex fit's tracks: a weight, a fit and a finite
-                covariance), track_sigma (B, T, 2) d0, z0 errors (cm) x track_error_scale (z0: x the scorer's k),
+                covariance), track_sigma (B, T, 2) d0, z0 errors (cm) x track_error_scale (z0: x the scorer's k, as in the PV fit),
                 track_vertex_weight (B, T) each track's weight in the PV fit (x its pv_score, without P(real)), track_chi2 (its 3D
                 compatibility, also of tracks not in the fit; NaN without a covariance), track_dca (B, T) and
                 track_closest_approach_point (B, T, 3) (the helix's 3D closest approach to the PV);
@@ -176,7 +177,7 @@ class HybridVertexHead(nn.Module):
 
     def apply_scorer(self, inputs, features=None):
         """inputs (TrackBuilder's second dict) with the scorer's logit, log_k and pv_score (B, T) (0 where not input), and
-        its covariances with the z0 error x k = exp(log_k)."""
+        its covariances with the z0 error x k = exp(log_k); covariance_without_k: the one it had."""
         z = self.primary.seed_z(inputs, inputs["weight"])
         mean = (inputs["weight"] * inputs["perigee"][..., 1]).sum(-1) / inputs["weight"].sum(-1).clamp(min=1e-300)
         scored = self.scorer(inputs, torch.where(torch.isfinite(z), z, mean), features)
@@ -184,6 +185,7 @@ class HybridVertexHead(nn.Module):
         factor[..., 1] = scored["log_k"].exp()
         scale = factor.unsqueeze(-1) * factor.unsqueeze(-2)
         return {**inputs, **scored, "pv_score": torch.sigmoid(scored["logit"]) * inputs["input"],
+                "covariance_without_k": inputs["covariance"],
                 **{key: inputs[key] * scale for key in ("covariance", "track_covariance") if key in inputs}}
 
     def from_tracks(self, tracks, inputs, track_features=None):
@@ -216,13 +218,18 @@ class HybridVertexHead(nn.Module):
 
     def _find_secondary(self, inputs, state, kept, valid):
         """The SV outputs, measured from the PV, and the primary vertices' states: with refit_pv, the PV's refitted
-        together with its SVs."""
+        together with its SVs. With a scorer the SVs use the track errors without k, and the PV stays."""
         pv_state, pv = self._pv(state, valid)
+        scored, search_state = "covariance_without_k" in inputs, pv_state
+        if scored:
+            inputs = {**inputs, "covariance": inputs["covariance_without_k"]}
+            search_state = {**pv_state, "ip_weight": self.vertex_fit.new_vertices(
+                pv_state["seed"], pv_state["links"], inputs)["ip_weight"]}
         # the other primary vertices' tracks are theirs (weight x (1 - their fit weight))
         others = (state["weight"] * (state["links"] > 0.5) * (kept & (torch.arange(
             kept.shape[1], device=kept.device) > 0)).unsqueeze(-1)).amax(dim=1)
-        found, sv_state, sv_ok = self.secondary({**inputs, "weight": inputs["weight"] * (others < 0.5)}, pv, pv_state)
-        if self.refit_pv and sv_ok.any():
+        found, sv_state, sv_ok = self.secondary({**inputs, "weight": inputs["weight"] * (others < 0.5)}, pv, search_state)
+        if self.refit_pv and not scored and sv_ok.any():
             # the PV and its SVs fitted together (tracks shared) where the event has an SV; the pileup list too
             joint = {k: torch.cat([v, sv_state[k]], dim=1) for k, v in pv_state.items()}
             self.vertex_fit.fit(joint, torch.cat([(valid & sv_ok.any(dim=1)).unsqueeze(1), sv_ok], dim=1), inputs)
