@@ -14,6 +14,8 @@ from .helix_tools import MM_PER_CM
 from .hitfit import fit_hits
 from .trackweights import LearnedWeights
 
+STAND_IN_PERIGEE = (0.0, 0.0, 0.0, math.pi / 2, 1.0)         # of the slots the vertex fit does not use
+
 
 class TrackBuilder(nn.Module):
     """
@@ -177,8 +179,7 @@ class TrackBuilder(nn.Module):
             "track_sigma": torch.where(has_sigma.unsqueeze(-1), sigma * self.track_error_scale, 1.0),
             "track_input_mask": fitted,
         }, {
-            "perigee": torch.where(fitted.unsqueeze(-1), perigee[..., :5],
-                                   perigee.new_tensor([0.0, 0.0, 0.0, math.pi / 2, 1.0])),
+            "perigee": torch.where(fitted.unsqueeze(-1), perigee[..., :5], perigee.new_tensor(STAND_IN_PERIGEE)),
             "covariance": torch.where(fitted[..., None, None], covariance,
                                       torch.eye(5, dtype=covariance.dtype, device=covariance.device)),
             "input": fitted, "weight": weight * fitted,

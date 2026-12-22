@@ -194,34 +194,38 @@ class PrimaryVertices(nn.Module):
         events = torch.arange(n_events, device=track_weight.device)
         score = tracks.get("pv_score", torch.ones_like(track_weight))
         for _ in range(n_tracks):                   # each pass takes >= 1 track from the pool of alive events
-            alive = alive & ~kept.all(dim=1)
-            if not alive.any():
+            # only the events still searched (their indices: rows) are computed
+            rows = (alive & ~kept.all(dim=1)).nonzero().squeeze(1)
+            z = self.seed_z(_events(tracks, rows), (track_weight * score * pool)[rows])
+            seeded = torch.isfinite(z)
+            rows, z = rows[seeded], z[seeded]
+            if not len(rows):
+                break
+            searched = _events(tracks, rows)
+            seed, prior, prior_variance = self._seed_and_prior(searched, z)
+            links, *transport = self._links(seed, searched, preselection)
+            # no track: move the seed to the nearest unused track's z0 and try again
+            empty = (~(links > 0.5).any(dim=1)).nonzero().squeeze(1)
+            if len(empty):
+                z0 = perigee[rows[empty], :, 1]
+                nearest = torch.where(pool[rows[empty]], (z0 - seed[empty, 2:]).abs(), torch.inf).argmin(dim=1, keepdim=True)
+                seed = seed.index_put((empty,), torch.cat([seed[empty, :2], z0.gather(1, nearest)], -1))
+                links, *transport = (old.index_put((empty,), new) for old, new in zip(
+                    (links, *transport), self._links(seed[empty], _events(searched, empty), preselection), strict=True))
+            found = (links > 0.5).any(dim=1)
+            rows = rows[found]
+            alive = torch.zeros_like(alive).index_fill(0, rows, True)
+            if not len(rows):
                 break
             slot = (~kept).to(torch.int8).argmax(dim=1)
-            z = self.seed_z(tracks, track_weight * score * pool)
-            alive = alive & torch.isfinite(z)
-            seed, prior, prior_variance = self._seed_and_prior(tracks, z)
-            links, *transport = self._links(seed, tracks, preselection)
-            # no track: move the seed to the nearest unused track's z0 and try again
-            empty = alive & ~(links > 0.5).any(dim=1)
-            if empty.any():
-                dz = torch.where(pool, (perigee[..., 1] - seed[:, 2:]).abs(), torch.inf)
-                seed = torch.where(empty.unsqueeze(-1), torch.stack(
-                    [seed[:, 0], seed[:, 1], perigee[events, dz.argmin(dim=1), 1]], -1), seed)
-                moved = empty.nonzero().squeeze(1)
-                links, *transport = (old.index_put((moved,), new) for old, new in zip(
-                    (links, *transport), self._links(seed[moved], _events(tracks, moved), preselection), strict=True))
-                alive = alive & (links > 0.5).any(dim=1)
-            if not alive.any():
-                break
             new = torch.zeros_like(kept)
-            new[events[alive], slot[alive]] = True
+            new[rows, slot[rows]] = True
             # the new vertex's state (its prior: the beam spot, or the density seed, also where the seed moved)
-            fresh = vertex_fit.new_vertices(seed[alive].unsqueeze(1), links[alive].unsqueeze(1), _events(tracks, alive),
-                                            prior[alive].unsqueeze(1), transport=[v[alive].unsqueeze(1) for v in transport],
-                                            prior_variance=prior_variance, score=score[alive].unsqueeze(1))
+            fresh = vertex_fit.new_vertices(seed[found].unsqueeze(1), links[found].unsqueeze(1), _events(tracks, rows),
+                                            prior[found].unsqueeze(1), transport=[v[found].unsqueeze(1) for v in transport],
+                                            prior_variance=prior_variance, score=score[rows].unsqueeze(1))
             for key, value in fresh.items():
-                state[key] = state[key].index_put((events[alive], slot[alive]), value[:, 0])
+                state[key] = state[key].index_put((rows, slot[rows]), value[:, 0])
             # the vertices to fit: the new one and every kept vertex connected to it through shared tracks
             linked = state["links"] > 0.5
             together = new.clone()
