@@ -11,7 +11,7 @@ lists its sources: our code, the matching ACTS v48.2.0 (or sPHENIX) source, and 
 hits + mask_probs
    │  §2  hard assignment of hits to tracks
    ▼
-TrackBuilder (tracks.py)
+TrackBuilder (tracks.py, with hitfit.py, acts.py, detector.py)
    │  §3  helix hit fit: Taubin circle, z against arc length, covariance from the hit errors
    │  §4  perigee parameters (d0, z0, φ, θ, q/p) at the beam line
    │  §5  optional: ACTS Kalman refit of the hits + propagation to the perigee (through material)
@@ -27,8 +27,8 @@ vertices (primaryvertex.py, secondaryvertex.py on vertexfit.py; helix geometry i
 vertex outputs (hybridvertexhead.py: HybridVertexHead.forward)
 ```
 
-`HybridVertexHead` ([hybridvertexhead.py:HybridVertexHead](../train/downstream/vertexing/hybridvertexhead.py#L40)) is `TrackBuilder` followed by
-the vertex finding (`PrimaryVertices`, `SecondaryVertices` on `VertexFit`); [`from_detector`](../train/downstream/vertexing/hybridvertexhead.py#L64) reads the settings from a detector file
+`HybridVertexHead` ([hybridvertexhead.py:HybridVertexHead](../train/downstream/vertexing/hybridvertexhead.py#L42)) is `TrackBuilder` followed by
+the vertex finding (`PrimaryVertices`, `SecondaryVertices` on `VertexFit`); [`from_detector`](../train/downstream/vertexing/hybridvertexhead.py#L68) reads the settings from a detector file
 (e.g. [`scripts/acts/detectors/sphenix/sphenix.yaml`](../scripts/acts/detectors/sphenix/sphenix.yaml)).
 
 ## 1. Conventions and units
@@ -45,7 +45,7 @@ Symbols used throughout:
 * $k = 0.299792458\times10^{-2}$ GeV/(T·cm) (`K_CM`), so $p_T = k\,|B_z|\,R$ with $R$ in cm.
 * $\mathbf{b} = (b_x, b_y)$: the beam line (`beam_position`, default $(0, 0)$).
 * $\rho$: the **signed** helix radius, $\rho = \dfrac{\sin\theta}{(q/p)\,k\,B_z}$, so $\operatorname{sign}\rho = \operatorname{sign}(qB_z)$.
-  $\rho > 0$: the track turns clockwise seen from $+z$; $\rho < 0$: anticlockwise. (`R_s` in tracks.py is the same
+  $\rho > 0$: the track turns clockwise seen from $+z$; $\rho < 0$: anticlockwise. (`R_s` in hitfit.py is the same
   quantity.)
 * Perigee point: $\mathbf{p}_\perp = \mathbf{b} + d_0(-\sin\phi, \cos\phi)$ (ACTS's sign of $d_0$); circle centre
   $\mathbf{c} = \mathbf{p}_\perp + \rho(\sin\phi, -\cos\phi)$.
@@ -76,9 +76,9 @@ $r <$ `silicon_max_radius` (25 cm) are silicon hits, with their own errors.
 With a field map, a track's $B_z$ is the mean over its hits of the map's $B_z$ (trilinear interpolation, clamped to the
 grid); otherwise the uniform `Bz` (1.4 T).
 
-**Sources** — Code: [tracks.py:_unnormalize_hits](../train/downstream/vertexing/tracks.py#L139),
-[tracks.py:TrackBuilder.forward](../train/downstream/vertexing/tracks.py#L529) (assignment, field, silicon),
-[tracks.py:_FieldMap.bz](../train/downstream/vertexing/tracks.py#L313).
+**Sources** — Code: [detector.py:_unnormalize_hits](../train/downstream/vertexing/detector.py#L73),
+[hitfit.py:fit_hits](../train/downstream/vertexing/hitfit.py#L45) (assignment, field), [detector.py:Detector.hit_errors](../train/downstream/vertexing/detector.py#L66) (silicon),
+[detector.py:_FieldMap.bz](../train/downstream/vertexing/detector.py#L116).
 ACTS: none (input preparation). Maths: —.
 
 ## 3. Helix hit fit
@@ -181,11 +181,11 @@ $C = I^{-1}$. Hit errors: TPC $\sigma_{r\phi} = 0.034$ cm, $\sigma_z = 0.1$ cm; 
 **Differs from ACTS:** ACTS has no counterpart for this step (it starts tracks from seeds and fits them with its
 Kalman filter, §5). z is fitted against the arc length $s$ (exact for a helix), not against $r$.
 
-**Sources** — Code: [tracks.py:_circle_fit](../train/downstream/vertexing/tracks.py#L79),
-[tracks.py:_helix_from_hits](../train/downstream/vertexing/tracks.py#L158),
+**Sources** — Code: [hitfit.py:_circle_fit](../train/downstream/vertexing/hitfit.py#L115),
+[hitfit.py:_helix_from_hits](../train/downstream/vertexing/hitfit.py#L175),
 [helix_tools.py:_arc_length](../train/downstream/vertexing/helix_tools.py#L19),
-[tracks.py:_line_fit](../train/downstream/vertexing/tracks.py#L54),
-[tracks.py:_track_covariance](../train/downstream/vertexing/tracks.py#L216).
+[hitfit.py:_line_fit](../train/downstream/vertexing/hitfit.py#L90),
+[hitfit.py:_track_covariance](../train/downstream/vertexing/hitfit.py#L233).
 ACTS: none. Maths: Taubin fit [7], its Newton form [8]; Deming regression [9]; least-squares covariance [4].
 
 ## 4. Perigee parameters
@@ -211,7 +211,7 @@ $$
 
 Without ACTS, the track's covariance is the hit-fit covariance (§3.5) at $s_r = 0$ with $l_1 = z_0$.
 
-**Sources** — Code: [tracks.py:_perigee_from_circle](../train/downstream/vertexing/tracks.py#L268),
+**Sources** — Code: [hitfit.py:_perigee_from_circle](../train/downstream/vertexing/hitfit.py#L285),
 [helix_tools.py:_helix_centre](../train/downstream/vertexing/helix_tools.py#L61).
 ACTS: [PerigeeSurface.hpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/include/Acts/Surfaces/PerigeeSurface.hpp).
 Maths: [12].
@@ -260,9 +260,9 @@ $C \leftarrow s_f\,C$, $s_f = 100$ (`acts_kalman_fallback_covariance_scale`; $\l
 built per hit (sPHENIX fits on its detector surfaces); the fallback is a soft down-weighting instead of dropping the
 track. No gradient flows through ACTS.
 
-**Sources** — Code: [tracks.py:TrackBuilder.forward](../train/downstream/vertexing/tracks.py#L555) (start state, hits,
-fallback), [acts.py:_ActsWorker.propagate](../train/downstream/vertexing/acts.py#L61),
-[acts_worker.py:build_propagator](../scripts/acts/acts_worker.py#L56),
+**Sources** — Code: [acts.py:ActsPropagator.perigee_tracks](../train/downstream/vertexing/acts.py#L117) (start state, hits),
+[tracks.py:TrackBuilder._acts_tracks](../train/downstream/vertexing/tracks.py#L113) (fallback), [acts.py:_ActsWorker.propagate](../train/downstream/vertexing/acts.py#L199),
+[acts_worker.py:build_propagator](../scripts/acts/acts_worker.py#L55),
 [perigee_propagator.cpp:propagate](../scripts/acts/perigee_propagator/perigee_propagator.cpp#L150),
 [perigee_propagator.cpp:refit](../scripts/acts/perigee_propagator/perigee_propagator.cpp#L279),
 [perigee_propagator.cpp:run](../scripts/acts/perigee_propagator/perigee_propagator.cpp#L369).
@@ -295,8 +295,8 @@ $w$ multiplies each track's weight in every vertex fit (§9).
 **Differs from ACTS:** ACTS's vertexing has no per-track weight ($w = 1$); here it is the track finder's
 $P(\text{real})$ and a place for learning.
 
-**Sources** — Code: [tracks.py:TrackBuilder._usable](../train/downstream/vertexing/tracks.py#L491),
-[tracks.py:TrackBuilder.forward](../train/downstream/vertexing/tracks.py#L604) (from line 604 on).
+**Sources** — Code: [tracks.py:TrackBuilder._usable](../train/downstream/vertexing/tracks.py#L62),
+[tracks.py:TrackBuilder._weighted](../train/downstream/vertexing/tracks.py#L137).
 ACTS: none. Maths: —.
 
 ## 7. Helix geometry for vertexing
@@ -386,7 +386,7 @@ $$
 Each track's momentum refitted to the vertex: $\tilde{\boldsymbol{\pi}}_i = W_i B_i^T G_i\,\mathbf{r}_i$ (used for SV
 momenta, §12).
 
-**Sources** — Code: [vertexfit.py:VertexFit._kalman](../train/downstream/vertexing/vertexfit.py#L137),
+**Sources** — Code: [vertexfit.py:VertexFit._kalman](../train/downstream/vertexing/vertexfit.py#L144),
 [secondaryvertex.py:SecondaryVertices._vertex_momentum](../train/downstream/vertexing/secondaryvertex.py#L190).
 ACTS: [KalmanVertexUpdater.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/src/Vertexing/KalmanVertexUpdater.cpp),
 [KalmanVertexUpdater.hpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/include/Acts/Vertexing/KalmanVertexUpdater.hpp).
@@ -419,9 +419,9 @@ Temperatures: one, $T = 1$ (as ACTS's example algorithm). The fit stops after th
 shift satisfies $\Delta\mathbf{x}^T C_v^{-1}\Delta\mathbf{x} \le 0.01$ (`max_relative_shift`), or after 30 iterations.
 With `shared=False` (SV seeds) the sum in the denominator has only the vertex's own term.
 
-**Sources** — Code: [vertexfit.py:VertexFit.fit](../train/downstream/vertexing/vertexfit.py#L155),
-[vertexfit.py:VertexFit.compatibility](../train/downstream/vertexing/vertexfit.py#L121),
-[vertexfit.py:VertexFit._relinearise](../train/downstream/vertexing/vertexfit.py#L128),
+**Sources** — Code: [vertexfit.py:VertexFit.fit](../train/downstream/vertexing/vertexfit.py#L162),
+[vertexfit.py:VertexFit.compatibility](../train/downstream/vertexing/vertexfit.py#L128),
+[vertexfit.py:VertexFit._relinearise](../train/downstream/vertexing/vertexfit.py#L135),
 [vertexfit.py:VertexFit.new_vertices](../train/downstream/vertexing/vertexfit.py#L85).
 ACTS: [AdaptiveMultiVertexFitter.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/src/Vertexing/AdaptiveMultiVertexFitter.cpp),
 [AdaptiveMultiVertexFitter.hpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/include/Acts/Vertexing/AdaptiveMultiVertexFitter.hpp),
@@ -486,9 +486,9 @@ fallback with relaxed preselection (ACTS returns no vertex); a cap of `max_verti
 beam-spot constraint, as in ACTS's shipped AMVF: the prior is the seed with 1 cm² in each coordinate.
 
 **Sources** — Code: [primaryvertex.py:_density_seed](../train/downstream/vertexing/primaryvertex.py#L15),
-[primaryvertex.py:PrimaryVertices._links](../train/downstream/vertexing/primaryvertex.py#L125),
-[primaryvertex.py:PrimaryVertices._amvf](../train/downstream/vertexing/primaryvertex.py#L137),
-[primaryvertex.py:PrimaryVertices.forward](../train/downstream/vertexing/primaryvertex.py#L103) (fallback), [hybridvertexhead.py:HybridVertexHead.forward](../train/downstream/vertexing/hybridvertexhead.py#L110) (PV).
+[primaryvertex.py:PrimaryVertices._links](../train/downstream/vertexing/primaryvertex.py#L145),
+[primaryvertex.py:PrimaryVertices._amvf](../train/downstream/vertexing/primaryvertex.py#L157),
+[primaryvertex.py:PrimaryVertices.forward](../train/downstream/vertexing/primaryvertex.py#L115) (fallback), [hybridvertexhead.py:HybridVertexHead._primary_outputs](../train/downstream/vertexing/hybridvertexhead.py#L187) (PV).
 ACTS: [AdaptiveMultiVertexFinder.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/src/Vertexing/AdaptiveMultiVertexFinder.cpp)
 (`doSeeding`, `canRecoverFromNoCompatibleTracks`, `keepNewVertex`, `isMergedVertex`),
 [AdaptiveMultiVertexFinder.hpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/include/Acts/Vertexing/AdaptiveMultiVertexFinder.hpp),
@@ -590,7 +590,7 @@ selection is unchanged. Off with `refit_pv=False`.
 
 **Differs from ACTS / sPHENIX:** neither refits the PV with the SVs; this step is ours.
 
-**Sources** — Code: [hybridvertexhead.py:HybridVertexHead.forward](../train/downstream/vertexing/hybridvertexhead.py#L176).
+**Sources** — Code: [hybridvertexhead.py:HybridVertexHead._find_secondary](../train/downstream/vertexing/hybridvertexhead.py#L170).
 ACTS: [AdaptiveMultiVertexFitter.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/src/Vertexing/AdaptiveMultiVertexFitter.cpp)
 (the multi-vertex fit reused). Maths: [1].
 
@@ -600,7 +600,7 @@ The check against ACTS runs ACTS's own `AdaptiveMultiVertexFinderAlgorithm` (Gau
 perigee tracks (mm) and compares its first vertex with HybridVertexHead's PV; `hard_cuts=True` is the like-for-like setting.
 
 **Sources** — Code: [acts_vertexing.py:main](../scripts/acts/acts_vertexing.py#L22),
-[compare_vertexing.py:main](../scripts/acts/compare_vertexing.py#L277).
+[compare_vertexing.py:main](../scripts/acts/compare_vertexing.py#L281).
 ACTS: [AdaptiveMultiVertexFinderAlgorithm.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Examples/Algorithms/Vertexing/src/AdaptiveMultiVertexFinderAlgorithm.cpp).
 Maths: [12].
 
@@ -609,7 +609,7 @@ Maths: [12].
 The two heads that are trained ([vertex_reconstruction_trainer.py](../train/downstream/vertex_reconstruction_trainer.py),
 `train_vertex_reconstruction.py`), each on the frozen backbone, with its own optimiser (AdamW, weight decay $10^{-4}$,
 gradient norm clipped to 1) and log. Training and validation call the same function
-([vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L540)); what
+([vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L563)); what
 differs is stated per head. Lengths are in cm, $B$ is the number of events of the batch, a batch holds `--train_batch_size`
 (32) training events and 1 validation event (`valid_batch_size = 1`).
 
@@ -627,12 +627,12 @@ With `position_mode='vote'` each hit $i$ also outputs a vote $\mathbf{v}_i$ (cm)
 
 **Sources** — Code: [purevertexhead.py:PureVertexHead](../train/downstream/vertexing/purevertexhead.py#L16),
 [loss.py:compute_vertex_set_loss](../train/downstream/loss.py#L905),
-[vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L540).
+[vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L563).
 
 #### 15.1.1 Truth targets
 
 Per event, from the per-hit truth ([downstream_util.py:get_vertex_label](../train/downstream/downstream_util.py#L84),
-called by [vertex_reconstruction_trainer.py:_truth_labels](../train/downstream/vertex_reconstruction_trainer.py#L508)):
+called by [vertex_reconstruction_trainer.py:_truth_labels](../train/downstream/vertex_reconstruction_trainer.py#L531)):
 
 1. A hit counts if it is real and its particle's production vertex $(x, y)$ lies within `truth_radius` (CLI
    `--truth_radius`, default 1.0 cm) of the beam line $\mathbf{b}$.
@@ -682,7 +682,7 @@ units of $s_c$ and is computed in float32. The cost is evaluated on the detached
 
 **Sources** — Code: [loss.py:VertexHungarianMatcher](../train/downstream/loss.py#L867),
 [loss.py:batch_dice_loss](../train/downstream/loss.py#L74), [loss.py:batch_focal_loss](../train/downstream/loss.py#L138),
-[vertex_reconstruction_trainer.py:train](../train/downstream/vertex_reconstruction_trainer.py#L673) (matcher built).
+[vertex_reconstruction_trainer.py:train](../train/downstream/vertex_reconstruction_trainer.py#L623) (matcher built).
 
 #### 15.1.3 Terms with the matching
 
@@ -809,7 +809,7 @@ variance. The votes are computed once, from the hit features, and shared by the 
 
 **Sources** — Code: [purevertexhead.py:PureVertexHead.votes](../train/downstream/vertexing/purevertexhead.py#L85),
 [purevertexhead.py:PureVertexHead.predict](../train/downstream/vertexing/purevertexhead.py#L101),
-[tracks.py:_unnormalize_hits](../train/downstream/vertexing/tracks.py#L139).
+[detector.py:_unnormalize_hits](../train/downstream/vertexing/detector.py#L73).
 
 #### 15.1.12 Total
 
@@ -835,10 +835,10 @@ own matching.
   training set's).
 * The training log has no per-term columns.
 
-**Sources** — Code: [vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L540),
+**Sources** — Code: [vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L563),
 [vertex_reconstruction_trainer.py:PURE_LOSS_WEIGHTS](../train/downstream/vertex_reconstruction_trainer.py#L471),
-[vertex_reconstruction_trainer.py:downstream_end_to_end_one_epoch](../train/downstream/vertex_reconstruction_trainer.py#L750),
-[vertex_reconstruction_trainer.py:validate_end_to_end_one_epoch](../train/downstream/vertex_reconstruction_trainer.py#L778).
+[vertex_reconstruction_trainer.py:downstream_end_to_end_one_epoch](../train/downstream/vertex_reconstruction_trainer.py#L839),
+[vertex_reconstruction_trainer.py:validate_end_to_end_one_epoch](../train/downstream/vertex_reconstruction_trainer.py#L873).
 
 #### 15.1.13 Logged metrics that are not losses
 
@@ -856,13 +856,13 @@ in it). The best-PV checkpoint is the epoch with the lowest `Val_PV_median_cm`
 among those with `Val_PV_rate` of at least `min_pv_rate` (`--min_pv_rate`, default 0.9; hybrid `--hybrid_min_pv_rate`,
 default 0.85).
 
-**Sources** — Code: [vertex_reconstruction_trainer.py:train](../train/downstream/vertex_reconstruction_trainer.py#L597),
-[vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L583).
+**Sources** — Code: [vertex_reconstruction_trainer.py:train](../train/downstream/vertex_reconstruction_trainer.py#L623),
+[vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L563).
 
 ### 15.2 Hybrid head (`HybridVertexHead`)
 
 **Trainable parameters.** With `learn_weights` (set by the trainer, `vertex_learn_weights = True`) the head's learnable
-parts are those of `TrackBuilder` ([tracks.py:TrackBuilder](../train/downstream/vertexing/tracks.py#L337)), the vertex
+parts are `LearnedWeights` ([trackweights.py:LearnedWeights](../train/downstream/vertexing/trackweights.py#L10), held by `TrackBuilder`), the vertex
 fit itself has none:
 
 * `track_weight_network`: $6 \to 32 \to 1$ (`weight_hidden_dim`) MLP with GELU and a softplus output, inputs $(p_\text{empty},
@@ -897,9 +897,9 @@ is left out of the epoch means. Learning rates: `--hybrid_max_lr`, `--hybrid_min
   same way ($\lVert\hat{\mathbf{x}} - \mathbf{x}_0\rVert$ over $\mathcal{E}$).
 
 **Sources** — Code: [loss.py:vertex_reg_loss](../train/downstream/loss.py#L803),
-[vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L586),
-[tracks.py:TrackBuilder](../train/downstream/vertexing/tracks.py#L439),
-[hybridvertexhead.py:HybridVertexHead.forward](../train/downstream/vertexing/hybridvertexhead.py#L110).
+[vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L563),
+[trackweights.py:LearnedWeights](../train/downstream/vertexing/trackweights.py#L10),
+[hybridvertexhead.py:HybridVertexHead.forward](../train/downstream/vertexing/hybridvertexhead.py#L117).
 
 ### 15.3 Comparison
 

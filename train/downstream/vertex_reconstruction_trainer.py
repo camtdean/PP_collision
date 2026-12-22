@@ -518,15 +518,15 @@ class DownstreamTrainer():
 
     def _beam_position(self):
         """The beam line (x, y) cm of the truth labels: HybridVertexHead's when built, else params.vertex_beam_position,
-        the detector file's (vertex_detector) beam_position_cm, TrackBuilder's default."""
+        the detector file's (vertex_detector) beam_position_cm, Detector's default."""
         if hasattr(self, "vertex_head"):
-            return self.vertex_head.tracks.beam_position
+            return self.vertex_head.tracks.detector.beam_position
         beam = getattr(self.params, "vertex_beam_position", None)
         if beam is None and getattr(self.params, "vertex_detector", None):
             import yaml
             with open(self.params.vertex_detector) as f:
                 beam = yaml.safe_load(f).get("beam_position_cm")
-        return tuple(beam or inspect.signature(vertexing.tracks.TrackBuilder.__init__).parameters["beam_position"].default)
+        return tuple(beam or inspect.signature(vertexing.detector.Detector.__init__).parameters["beam_position"].default)
 
     def _truth_labels(self, reg, label, mask):
         """get_vertex_label over the hits whose particle starts within params.truth_radius of the beam line (padded

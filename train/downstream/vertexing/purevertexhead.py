@@ -10,7 +10,7 @@ from trackinghead import FFNBlock, RefinementLayer
 from fm4npp.models.embed import EmbedderAdd
 from fm4npp.models.rmsnorm import RMSNorm
 
-from .tracks import TPC_NORMALIZATION, _unnormalize_hits
+from .detector import TPC_NORMALIZATION, _unnormalize_hits
 
 
 class PureVertexHead(nn.Module):

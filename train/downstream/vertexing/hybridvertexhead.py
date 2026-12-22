@@ -15,13 +15,15 @@ import os
 import torch
 import torch.nn as nn
 
+from .acts import ActsPropagator
+from .detector import Detector
 from .helix_tools import _expand, _impact_at_points
 from .primaryvertex import PrimaryVertices
 from .secondaryvertex import SecondaryVertices
 from .tracks import TrackBuilder
 from .vertexfit import VertexFit
 
-_PARTS = (TrackBuilder, VertexFit, PrimaryVertices, SecondaryVertices)
+_PARTS = (Detector, ActsPropagator, TrackBuilder, VertexFit, PrimaryVertices, SecondaryVertices)
 
 
 @functools.cache
@@ -30,17 +32,18 @@ def _setting_names(part):
     parameters = inspect.signature(part.__init__).parameters
     if any(p.kind in (p.VAR_KEYWORD, p.VAR_POSITIONAL) for p in parameters.values()):
         raise TypeError(f"{part.__name__}.__init__ takes *args/**kwargs; HybridVertexHead needs every setting named")
-    return frozenset(parameters) - {"self", "vertex_fit"}
+    return frozenset(parameters) - {"self", "detector", "acts", "vertex_fit"}
 
 
 if sum(len(_setting_names(part)) for part in _PARTS) != len(frozenset().union(*map(_setting_names, _PARTS))):
-    raise TypeError("TrackBuilder, VertexFit, PrimaryVertices and SecondaryVertices must not share a setting's name")
+    raise TypeError(f"{', '.join(part.__name__ for part in _PARTS)} must not share a setting's name")
 
 
 class HybridVertexHead(nn.Module):
     """
     TrackBuilder (self.tracks) then the primary and secondary vertices (self.primary, self.secondary, on the fit
-    self.vertex_fit). Takes their settings as keywords.
+    self.vertex_fit). Takes their settings, and those of the Detector (self.tracks.detector) and the ActsPropagator
+    (self.tracks.acts), as keywords.
 
     Args:
         find_secondary, refit_pv: SVs, and the PV refitted together with them (tracks shared).
@@ -52,12 +55,13 @@ class HybridVertexHead(nn.Module):
             raise TypeError(f"HybridVertexHead has no settings {unknown}")
         part = lambda cls, *args: cls(*args, **{k: v for k, v in settings.items() if k in _setting_names(cls)})  # noqa: E731
         self.find_secondary, self.refit_pv = find_secondary, refit_pv
-        self.tracks, self.vertex_fit = part(TrackBuilder), part(VertexFit)
+        detector = part(Detector)
+        self.tracks, self.vertex_fit = part(TrackBuilder, detector, part(ActsPropagator, detector)), part(VertexFit)
         self.primary, self.secondary = part(PrimaryVertices, self.vertex_fit), part(SecondaryVertices, self.vertex_fit)
 
     @staticmethod
     def setting_names():
-        """The settings HybridVertexHead takes: its own and those of TrackBuilder, VertexFit and the two vertex searches."""
+        """The settings HybridVertexHead takes: its own and those of its parts (_PARTS)."""
         return frozenset({"find_secondary", "refit_pv"}).union(*map(_setting_names, _PARTS))
 
     @classmethod
@@ -145,36 +149,53 @@ class HybridVertexHead(nn.Module):
                 (B, K), sv_momentum (B, K, 3) GeV, sv_track_mask, sv_track_weight (B, K, T), displaced_mask,
                 displaced_weight (B, T) the candidates.
         """
-        tracks, inputs = self.tracks(class_probs, mask_probs, points, padding_mask, track_parameters, track_covariance)
-        bad = tracks["track_parameters"][..., 0].isnan()                 # tracks without a fit
+        return self.from_tracks(*self.tracks(class_probs, mask_probs, points, padding_mask, track_parameters,
+                                             track_covariance))
+
+    def from_tracks(self, tracks, inputs):
+        """forward's outputs from TrackBuilder's two dicts: tracks (outputs, passed on) and inputs (the vertex fit's)."""
         # the vertices kept: the first slots, in the order found (the PV: slot 0)
         state, kept, step = self.primary(inputs)
-        valid = step >= 0
-        pv_state = {k: v[:, :1] for k, v in state.items()}
-        pv = pv_state["position"][:, 0].masked_fill(~valid.unsqueeze(-1), torch.nan)
-
-        result = {}
+        secondary = {}
         if self.find_secondary:
-            # the other primary vertices' tracks are theirs (weight x (1 - their fit weight))
-            others = (state["weight"] * (state["links"] > 0.5) * (kept & (torch.arange(
-                kept.shape[1], device=kept.device) > 0)).unsqueeze(-1)).amax(dim=1)
-            result, sv_state, sv_ok = self.secondary({**inputs, "weight": inputs["weight"] * (others < 0.5)}, pv, pv_state)
-            if self.refit_pv and sv_ok.any():
-                # the PV and its SVs fitted together (tracks shared) where the event has an SV; the pileup list too
-                joint = {k: torch.cat([v, sv_state[k]], dim=1) for k, v in pv_state.items()}
-                self.vertex_fit.fit(joint, torch.cat([(valid & sv_ok.any(dim=1)).unsqueeze(1), sv_ok], dim=1), inputs)
-                pv_state, sv_state = {k: v[:, :1] for k, v in joint.items()}, {k: v[:, 1:] for k, v in joint.items()}
-                state = {k: torch.cat([pv_state[k], v[:, 1:]], dim=1) for k, v in state.items()}
-                pv = pv_state["position"][:, 0].masked_fill(~valid.unsqueeze(-1), torch.nan)
-            # the SV outputs, measured from the (refitted) PV
-            result = {**self.secondary.outputs(sv_state, sv_ok, pv, pv_state["covariance"][:, 0]), **result}
+            secondary, state = self._find_secondary(inputs, state, kept, step >= 0)
+        return {**tracks, **secondary, **self._primary_outputs(tracks, inputs, state, kept, step)}
 
-        # the PV's outputs; per-track ones NaN for tracks without a fit
+    @staticmethod
+    def _pv(state, valid):
+        """The PV's state (B, 1) and position (B, 3) cm (NaN where not valid) of the primary vertices' states."""
+        pv_state = {k: v[:, :1] for k, v in state.items()}
+        return pv_state, pv_state["position"][:, 0].masked_fill(~valid.unsqueeze(-1), torch.nan)
+
+    def _find_secondary(self, inputs, state, kept, valid):
+        """The SV outputs, measured from the PV, and the primary vertices' states: with refit_pv, the PV's refitted
+        together with its SVs."""
+        pv_state, pv = self._pv(state, valid)
+        # the other primary vertices' tracks are theirs (weight x (1 - their fit weight))
+        others = (state["weight"] * (state["links"] > 0.5) * (kept & (torch.arange(
+            kept.shape[1], device=kept.device) > 0)).unsqueeze(-1)).amax(dim=1)
+        found, sv_state, sv_ok = self.secondary({**inputs, "weight": inputs["weight"] * (others < 0.5)}, pv, pv_state)
+        if self.refit_pv and sv_ok.any():
+            # the PV and its SVs fitted together (tracks shared) where the event has an SV; the pileup list too
+            joint = {k: torch.cat([v, sv_state[k]], dim=1) for k, v in pv_state.items()}
+            self.vertex_fit.fit(joint, torch.cat([(valid & sv_ok.any(dim=1)).unsqueeze(1), sv_ok], dim=1), inputs)
+            sv_state = {k: v[:, 1:] for k, v in joint.items()}
+            state = {k: torch.cat([joint[k][:, :1], v[:, 1:]], dim=1) for k, v in state.items()}
+            pv_state, pv = self._pv(state, valid)
+        return {**self.secondary.outputs(sv_state, sv_ok, pv, pv_state["covariance"][:, 0]), **found}, state
+
+    def _primary_outputs(self, tracks, inputs, state, kept, step):
+        """The outputs of the PV and of all primary vertices; per-track ones NaN for tracks without a fit."""
+        bad, valid = tracks["track_parameters"][..., 0].isnan(), step >= 0
+        pv_state, pv = self._pv(state, valid)
         weight = (pv_state["weight"] * (pv_state["links"] > 0.5))[:, 0]
         loc, axes = _impact_at_points(torch.where(bad.unsqueeze(-1), inputs["perigee"], tracks["track_parameters"][..., :5]),
                                       inputs["bz"], inputs["beam"], pv.nan_to_num().unsqueeze(1))
         per_track = lambda v: v.masked_fill(_expand(bad | ~valid.unsqueeze(-1), v), torch.nan)  # noqa: E731
-        result.update({
+        # all primary vertices (pileup), in the order found; each track's (weight >= 0.5, else -1)
+        fit_weight = state["weight"] * (state["links"] > 0.5) * kept.unsqueeze(-1)
+        best, index = fit_weight.max(dim=1)
+        return {
             "vertex_estimate": pv, "fit_is_valid": valid, "vertex_from_fallback": step > 0,
             "vertex_fallback_step": step,
             "vertex_covariance": pv_state["covariance"][:, 0].masked_fill(~valid.view(-1, 1, 1), torch.nan),
@@ -184,14 +205,8 @@ class HybridVertexHead(nn.Module):
             "track_chi2": per_track(self.vertex_fit.compatibility(pv_state, pv.nan_to_num().unsqueeze(1)).squeeze(1)),
             "track_dca": per_track(loc.norm(dim=-1)),
             "track_closest_approach_point": per_track(pv.nan_to_num().unsqueeze(1) + (loc.unsqueeze(-1) * axes).sum(-2)),
-        })
-        # all primary vertices (pileup), in the order found; each track's (weight >= 0.5, else -1)
-        fit_weight = state["weight"] * (state["links"] > 0.5) * kept.unsqueeze(-1)
-        best, index = fit_weight.max(dim=1)
-        result.update({
             "primary_vertices": state["position"].masked_fill(~kept.unsqueeze(-1), torch.nan),
             "primary_vertex_valid": kept,
             "primary_vertex_n_tracks": (fit_weight >= 0.5).sum(-1),
             "track_primary_vertex": torch.where(best >= 0.5, index, -1),
-        })
-        return {**tracks, **result}
+        }

@@ -1,11 +1,11 @@
 """
 acts_worker.py: ACTS computing perigee parameters and covariances for track states, inside the ACTS image with
-the module from build_images.sh (perigee_propagator/build/install). HybridVertexHead (TrackBuilder, use_acts) starts it once and
+the module from build_images.sh (perigee_propagator/build/install). HybridVertexHead (ActsPropagator, use_acts) starts it once and
 streams batches:
 
     singularity exec acts-base-48.2.0.sif acts-python scripts/acts/acts_worker.py '<json config>'
 
-Config (TrackBuilder.acts_worker_config, mm and T): reference, bz_tesla or field_map (+ field_map_kind),
+Config (ActsPropagator.worker_config, mm and T): reference, bz_tesla or field_map (+ field_map_kind),
 geometry + geometry_config (+ material_map, energy_loss), max_steps, threads (null: the CPUs this process may use),
 particle_pdg and particle_mass (GeV; null: ACTS's mass for the PDG id), kalman_refit, kalman_start_covariance_scale and
 kalman_material (the gas between the refit's hits: X0, L0 mm, A, Z, density g/cm^3; null: none).

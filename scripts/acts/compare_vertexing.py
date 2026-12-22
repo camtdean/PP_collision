@@ -190,13 +190,14 @@ def acts_vertices(head, outs):
                 writer.writerow(TRACK_COLUMNS)
                 for i, (p, c) in enumerate(zip(params[keep], cov[keep], strict=True)):
                     writer.writerow([i, *p[:5], *np.diag(c)[:5], *(c[a, b] for a in range(5) for b in range(5) if a != b)])
-        command = head.tracks.acts_worker_command()
+        command = head.tracks.acts.worker_command()
         if command[:2] == ["singularity", "exec"]:
             command = [*command[:2], "--bind", tmp, *command[2:]]
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "acts_vertexing.py")
-        field = ["--field_map", head.tracks.field_map, "--field_map_kind", head.tracks.field_map_kind] if head.tracks.field_map else []
-        beamspot = [str(v) for v in head.tracks.acts_worker_config()["reference"]]       # the perigee reference, mm
-        subprocess.run([*command, script, tmp, "--bz_tesla", str(head.tracks.Bz), *field, "--beamspot", *beamspot], check=True)
+        detector = head.tracks.detector
+        field = ["--field_map", detector.field_map, "--field_map_kind", detector.field_map_kind] if detector.field_map else []
+        beamspot = [str(v) for v in head.tracks.acts.worker_config()["reference"]]       # the perigee reference, mm
+        subprocess.run([*command, script, tmp, "--bz_tesla", str(detector.Bz), *field, "--beamspot", *beamspot], check=True)
         found = []
         for e in range(len(outs)):
             with open(os.path.join(tmp, f"event{e:09d}-vertices.csv"), newline="") as f:
