@@ -1,8 +1,8 @@
 """
 vertexing: vertex reconstruction from track-finder output. HybridVertexHead (hybridvertexhead.py), the training interface, chains
 TrackBuilder (tracks.py: track usability and weights, on hitfit.py's hit fit or acts.py's ACTS tracks, with detector.py's
-detector values and trackweights.py's learnable parts) and the primary and secondary vertices
-(primaryvertex.py, secondaryvertex.py, both on vertexfit.py's shared fit);
+detector values and trackweights.py's learnable parts), trackscorer.py's optional network and the primary and secondary
+vertices (primaryvertex.py, secondaryvertex.py, both on vertexfit.py's shared fit);
 helix_tools.py holds the units, shared helix geometry and soft cuts.
 """
 from .acts import ACTS_TIMING

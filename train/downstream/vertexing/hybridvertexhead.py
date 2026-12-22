@@ -21,6 +21,7 @@ from .helix_tools import _expand, _impact_at_points
 from .primaryvertex import PrimaryVertices
 from .secondaryvertex import SecondaryVertices
 from .tracks import TrackBuilder
+from .trackscorer import TrackScorer
 from .vertexfit import VertexFit
 
 _PARTS = (Detector, ActsPropagator, TrackBuilder, VertexFit, PrimaryVertices, SecondaryVertices)
@@ -47,22 +48,27 @@ class HybridVertexHead(nn.Module):
 
     Args:
         find_secondary, refit_pv: SVs, and the PV refitted together with them (tracks shared).
+        scorer: TrackScorer's settings: a network (self.scorer) scores each track for coming from a primary vertex and
+            scales its z0 error; None: none. Not together with learn_weights.
     """
-    def __init__(self, find_secondary: bool = True, refit_pv: bool = True, **settings):
+    def __init__(self, find_secondary: bool = True, refit_pv: bool = True, scorer: dict = None, **settings):
         super().__init__()
         unknown = sorted(set(settings) - self.setting_names())
         if unknown:
             raise TypeError(f"HybridVertexHead has no settings {unknown}")
+        if scorer is not None and settings.get("learn_weights"):
+            raise ValueError("scorer and learn_weights both weight the tracks: use one")
         part = lambda cls, *args: cls(*args, **{k: v for k, v in settings.items() if k in _setting_names(cls)})  # noqa: E731
         self.find_secondary, self.refit_pv = find_secondary, refit_pv
         detector = part(Detector)
         self.tracks, self.vertex_fit = part(TrackBuilder, detector, part(ActsPropagator, detector)), part(VertexFit)
         self.primary, self.secondary = part(PrimaryVertices, self.vertex_fit), part(SecondaryVertices, self.vertex_fit)
+        self.scorer = None if scorer is None else TrackScorer(**scorer)
 
     @staticmethod
     def setting_names():
         """The settings HybridVertexHead takes: its own and those of its parts (_PARTS)."""
-        return frozenset({"find_secondary", "refit_pv"}).union(*map(_setting_names, _PARTS))
+        return frozenset({"find_secondary", "refit_pv", "scorer"}).union(*map(_setting_names, _PARTS))
 
     @classmethod
     def from_detector(cls, path, **overrides):
@@ -115,7 +121,7 @@ class HybridVertexHead(nn.Module):
         return cls(**{**{k: v for k, v in kwargs.items() if v is not None}, **overrides})
 
     def forward(self, class_probs=None, mask_probs=None, points=None, padding_mask=None, track_parameters=None,
-                track_covariance=None):
+                track_covariance=None, track_features=None):
         """
         Args:
             class_probs: (B, T, 2) P(empty), P(real); always required (P(real) is the base track weight).
@@ -123,6 +129,7 @@ class HybridVertexHead(nn.Module):
                 (unused with track_parameters).
             track_parameters, track_covariance: (B, T, 6), (B, T, 6, 6) given perigee tracks instead of hits
                 (ACTS units: mm).
+            track_features: (B, T, feature_dim) the backbone's features of each track, for a scorer with feature_dim.
 
         Returns:
             dict (the PV: AMVF's first vertex; with find_secondary and refit_pv, refitted together with the SVs where
@@ -136,8 +143,8 @@ class HybridVertexHead(nn.Module):
                 track_primary_vertex (B, T) each track's vertex (-1: none).
                 track_parameters (B, T, 6) cm, track_position, track_direction (B, T, 3), track_weight,
                 track_quality_mask, track_input_mask (the vertex fit's tracks: a weight, a fit and a finite
-                covariance), track_sigma (B, T, 2) d0, z0 errors (cm) x track_error_scale, track_vertex_weight
-                (B, T) each track's weight in the PV fit (x its pv_score, without P(real)), track_chi2 (its 3D
+                covariance), track_sigma (B, T, 2) d0, z0 errors (cm) x track_error_scale (z0: x the scorer's k),
+                track_vertex_weight (B, T) each track's weight in the PV fit (x its pv_score, without P(real)), track_chi2 (its 3D
                 compatibility, also of tracks not in the fit; NaN without a covariance), track_dca (B, T) and
                 track_closest_approach_point (B, T, 3) (the helix's 3D closest approach to the PV);
                 acts_failed (B, T) with use_acts: usable by the hit fit, lost by ACTS;
@@ -151,11 +158,29 @@ class HybridVertexHead(nn.Module):
                 displaced_weight (B, T) the candidates.
         """
         return self.from_tracks(*self.tracks(class_probs, mask_probs, points, padding_mask, track_parameters,
-                                             track_covariance))
+                                             track_covariance), track_features)
 
-    def from_tracks(self, tracks, inputs):
+    def apply_scorer(self, inputs, features=None):
+        """inputs (TrackBuilder's second dict) with the scorer's logit, log_k and pv_score (B, T) (0 where not input), and
+        its covariances with the z0 error x k = exp(log_k)."""
+        z = self.primary.seed_z(inputs, inputs["weight"])
+        mean = (inputs["weight"] * inputs["perigee"][..., 1]).sum(-1) / inputs["weight"].sum(-1).clamp(min=1e-300)
+        scored = self.scorer(inputs, torch.where(torch.isfinite(z), z, mean), features)
+        factor = torch.ones_like(inputs["perigee"])
+        factor[..., 1] = scored["log_k"].exp()
+        scale = factor.unsqueeze(-1) * factor.unsqueeze(-2)
+        return {**inputs, **scored, "pv_score": torch.sigmoid(scored["logit"]) * inputs["input"],
+                **{key: inputs[key] * scale for key in ("covariance", "track_covariance") if key in inputs}}
+
+    def from_tracks(self, tracks, inputs, track_features=None):
         """forward's outputs from TrackBuilder's two dicts: tracks (outputs, passed on) and inputs (the vertex fit's; its
         track_covariance is optional: without it, tracks not in the fit have no track_chi2)."""
+        if self.scorer is not None:
+            inputs = self.apply_scorer(inputs, track_features)
+            k = inputs["log_k"].exp()
+            tracks = {**tracks, "track_sigma": tracks["track_sigma"] * torch.stack([torch.ones_like(k), k], -1)}
+        elif track_features is not None:
+            raise ValueError("track_features need a scorer")
         # the vertices kept: the first slots, in the order found (the PV: slot 0)
         state, kept, step = self.primary(inputs)
         secondary = {}

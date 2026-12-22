@@ -87,14 +87,15 @@ class TrackBuilder(nn.Module):
             dict, the vertex fit's tracks (stand-ins where not input): perigee (B, T, 5) cm, covariance (B, T, 5, 5)
             x track_error_scale^2, bz (B, T) Bz at the perigee, n_hits (inf for given tracks), n_silicon_hits,
             input (track_input_mask), weight (B, T) (0 where not input), beam (2,) the beam line's (x, y);
-            track_covariance (B, T, 5, 5): covariance of every track with a fit, also where not input (NaN: none).
+            track_covariance (B, T, 5, 5): covariance of every track with a fit, also where not input (NaN: none);
+            p_real (B, T) P(real), refit_failed (B, T) 1 where the Kalman refit failed.
         """
-        lost, n_hits, n_silicon_hits = {}, None, None
+        lost, n_hits, n_silicon_hits, refit_failed = {}, None, None, None
         if track_parameters is None:
             fit = fit_hits(points, mask_probs, padding_mask, self.detector, self.min_hits)
             n_hits, n_silicon_hits = fit.n_hits, fit.n_silicon_hits
             if self.use_acts:
-                track_parameters, track_covariance, lost = self._acts_tracks(fit)
+                track_parameters, track_covariance, refit_failed, lost = self._acts_tracks(fit)
         if track_parameters is None:
             # the hit fit as perigee tracks; its circle comes back with the field its pT and charge came from
             perigee, bz, covariance = fit.perigee(), fit.bz, fit.covariance(torch.zeros_like(fit.n_hits), False)
@@ -109,19 +110,22 @@ class TrackBuilder(nn.Module):
             **inputs, "bz": torch.as_tensor(bz, dtype=torch.float64, device=weight.device).expand(weight.shape),
             "n_hits": torch.full_like(weight, torch.inf) if n_hits is None else n_hits,
             "n_silicon_hits": torch.zeros_like(weight) if n_silicon_hits is None else n_silicon_hits,
+            "p_real": class_probs[..., 1].double(),
+            "refit_failed": torch.zeros_like(weight) if refit_failed is None else refit_failed.to(weight.dtype),
             "beam": perigee.new_tensor(self.detector.beam_position)}
 
     def _acts_tracks(self, fit):
         """ACTS's tracks of a HitFit (mm): parameters (B, T, 6), covariance (B, T, 6, 6) (inflated where the Kalman refit
-        failed: those tracks count less) and the output masks acts_failed, acts_refit_failed."""
+        failed: those tracks count less), which refits failed (B, T) and the output masks acts_failed, acts_refit_failed."""
         parameters, covariance, ok, refitted = self.acts.perigee_tracks(fit)
         usable = self._usable(fit.helix["pT"], fit.helix["beam_dca"])
         lost = {"acts_failed": usable & ~ok}
+        refit_failed = ok & ~refitted if self.acts.acts_kalman_refit else torch.zeros_like(ok)
         if self.acts.acts_kalman_refit:
             scale = self.learned.fallback_scale() if self.learn_weights else self.acts.acts_kalman_fallback_covariance_scale
-            covariance = covariance * torch.where(ok & ~refitted, scale, 1.0)[..., None, None]
-            lost["acts_refit_failed"] = ok & ~refitted & usable
-        return parameters, covariance, lost
+            covariance = covariance * torch.where(refit_failed, scale, 1.0)[..., None, None]
+            lost["acts_refit_failed"] = refit_failed & usable
+        return parameters, covariance, refit_failed, lost
 
     def _from_acts_units(self, track_parameters, track_covariance):
         """Perigee tracks in ACTS units (mm) as perigee (B, T, 6) cm, Bz there (T) and covariance (B, T, 5, 5) cm."""

@@ -112,6 +112,11 @@ class PrimaryVertices(nn.Module):
         self.beam_spot_sigma_z = beam_spot_sigma_z
         self.fallback_preselection = tuple(tuple(float(v) for v in step) for step in fallback_preselection)
 
+    def seed_z(self, tracks, weight):
+        """The density seed's z (B,) of the tracks with weight (B, T) (NaN without one)."""
+        return _density_seed(tracks["perigee"][..., 0], tracks["perigee"][..., 1], tracks["covariance"][..., :2, :2], weight,
+                             self.seed_d0_significance, self.seed_z0_significance)
+
     def forward(self, tracks):
         """
         The primary vertices of each event's tracks: the vertex states (B, K = max_vertices) and kept (B, K), the kept
@@ -157,7 +162,7 @@ class PrimaryVertices(nn.Module):
     def _amvf(self, tracks, preselection):
         """ACTS's AMVF over each event's input tracks (weight 0: not used) with the tracks' preselection (z interval
         cm, significance): the vertex states (B, K) and kept (B, K), the kept ones first, in the order found."""
-        vertex_fit, track_weight, perigee, cov = self.vertex_fit, tracks["weight"], tracks["perigee"], tracks["covariance"]
+        vertex_fit, track_weight, perigee = self.vertex_fit, tracks["weight"], tracks["perigee"]
         n_events, n_tracks = track_weight.shape
         K = self.max_vertices
         state = vertex_fit.empty_vertices(n_events, K, n_tracks, track_weight.dtype, track_weight.device)
@@ -172,8 +177,7 @@ class PrimaryVertices(nn.Module):
             if not alive.any():
                 break
             slot = (~kept).to(torch.int8).argmax(dim=1)
-            z = _density_seed(perigee[..., 0], perigee[..., 1], cov[..., :2, :2], track_weight * score * pool,
-                              self.seed_d0_significance, self.seed_z0_significance)
+            z = self.seed_z(tracks, track_weight * score * pool)
             alive = alive & torch.isfinite(z)
             seed = torch.cat([tracks["beam"].expand(n_events, 2), z.nan_to_num().unsqueeze(-1)], -1)
             prior = torch.cat([seed[:, :2], torch.full_like(seed[:, 2:], self.beam_spot_z)], -1) if self.beam_spot else seed
