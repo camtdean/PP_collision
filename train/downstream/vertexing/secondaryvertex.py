@@ -23,7 +23,8 @@ class SecondaryVertices(nn.Module):
             primary vertices are not candidates.
         sv_max_radius, sv_max_projected_dz, sv_max_pair_dca, sv_min_path (cm): pair seeds at circle intersections.
         sv_max_track_chi2: further tracks attached to a seed; sv_max_chi2_per_dof; sv_merge_distance (cm): one SV per
-            group closer than this; max_sv_per_event.
+            group closer than this; sv_max_seeds: pair seeds fitted per event, those of the smallest pair DCA (one SV of n tracks
+            has n (n - 1) / 2); max_sv_per_event: the SVs kept, by the same order.
     """
     def __init__(
         self,
@@ -39,6 +40,7 @@ class SecondaryVertices(nn.Module):
         sv_max_track_chi2: float = 9.0,
         sv_max_chi2_per_dof: float = 10.0,
         sv_merge_distance: float = 0.1,
+        sv_max_seeds: int = 32,
         max_sv_per_event: int = 6,
     ):
         super().__init__()
@@ -54,6 +56,7 @@ class SecondaryVertices(nn.Module):
         self.sv_max_track_chi2 = sv_max_track_chi2
         self.sv_max_chi2_per_dof = sv_max_chi2_per_dof
         self.sv_merge_distance = sv_merge_distance
+        self.sv_max_seeds = sv_max_seeds
         self.max_sv_per_event = max_sv_per_event
 
     def _sv_seeds(self, tracks, candidate, pv):
@@ -104,7 +107,7 @@ class SecondaryVertices(nn.Module):
         vertex_fit, track_weight = self.vertex_fit, tracks["weight"]
         n_events, n_tracks = track_weight.shape
         dtype, device = track_weight.dtype, track_weight.device
-        K = self.max_sv_per_event
+        max_sv = self.max_sv_per_event
         # candidates (soft): at least sv_min_track_hits TPC hits; displaced from the PV: with silicon hits by
         # sPHENIX's impact cuts (sv_min_track_dca_xy / _z), TPC-only by PV compatibility (sv_min_track_pv_chi2)
         q, _ = _perigee_at_points(tracks["perigee"], tracks["bz"], tracks["beam"], pv.nan_to_num().unsqueeze(1))
@@ -126,7 +129,8 @@ class SecondaryVertices(nn.Module):
             seeds = torch.zeros(n_events, 1, 3, dtype=dtype, device=device)
             pair_dca, score = seeds[..., 0] + torch.inf, seeds[..., 0]
             pairs = torch.zeros(n_events, 1, 2, dtype=torch.long, device=device)
-        # the K best pairs (smallest pair DCA)
+        # the K best pairs (smallest pair DCA), as many as the fullest event needs
+        K = max(max_sv, min(self.sv_max_seeds, int((score > 0.5).sum(-1).max()))) if n_events else max_sv
         best = pair_dca.masked_fill(score <= 0.5, torch.inf).argsort(dim=-1)[:, :K]
         if best.shape[1] < K:
             best = torch.cat([best, best.new_zeros(n_events, K - best.shape[1])], 1)
@@ -162,6 +166,10 @@ class SecondaryVertices(nn.Module):
         beats = (quality.unsqueeze(1) < quality.unsqueeze(2)) | ((quality.unsqueeze(1) == quality.unsqueeze(2))
                                                                   & torch.ones(K, K, dtype=torch.bool, device=device).tril(-1))
         ok = ok & ~(ok.unsqueeze(1) & (distance < self.sv_merge_distance) & beats).any(dim=2)
+        if K > max_sv:                  # the first max_sv SVs, in the seeds' order
+            slots = (~ok).to(torch.int8).argsort(dim=1, stable=True)[:, :max_sv].sort(dim=1).values
+            take = lambda v: v.gather(1, slots.view(*slots.shape, *[1] * (v.dim() - 2)).expand(-1, -1, *v.shape[2:]))  # noqa: E731
+            state, ok, seed_pair_dca = {key: take(value) for key, value in state.items()}, take(ok), take(seed_pair_dca)
         return ({"sv_pair_dca": seed_pair_dca.masked_fill(~ok, torch.nan), "displaced_mask": candidate,
                  "displaced_weight": track_weight * candidate_weight}, state, ok)
 

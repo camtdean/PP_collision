@@ -115,7 +115,8 @@ def get_vertex_label(reg, valid_tracks, particle_id, tolerance_cm=1e-3, min_part
         first = torch.full((len(unique_ids),), len(hits), device=device).scatter_reduce(0, inverse, position, "amin")
         origins = reg[b, hits[first], 3:6]
         # clusters: origins linked by steps under tolerance_cm, each labelled by its lowest member
-        near, label = torch.cdist(origins, origins) < tolerance_cm, torch.arange(len(origins), device=device)
+        near = torch.cdist(origins, origins, compute_mode="donot_use_mm_for_euclid_dist") < tolerance_cm
+        label = torch.arange(len(origins), device=device)
         while not torch.equal(label, new := torch.where(near, label, len(origins)).amin(dim=-1)):
             label = new
         _, cluster, size = torch.unique(label, return_inverse=True, return_counts=True)

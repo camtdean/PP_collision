@@ -2,11 +2,12 @@
 acts_vertexing.py: ACTS's own vertex finding, as shipped (AdaptiveMultiVertexFinderAlgorithm, Gaussian track-density
 seeder), on per-event perigee tracks; a reference for HybridVertexHead, run by compare_vertexing.py inside the ACTS image:
 
-    singularity exec acts-base-48.2.0.sif acts-python scripts/acts/acts_vertexing.py <dir> --beamspot <x y z mm> \
+    singularity exec acts-base-48.2.0.sif acts-python scripts/acts/acts_vertexing.py <dir> \
         (--bz_tesla 1.4 | --field_map <field.txt>)
 
-Reads <dir>/event<N:09>-tracks.csv (CsvTrackParameterReader: perigee at --beamspot, mm) and writes the vertices
-found to <dir>/event<N:09>-vertices.csv (CsvVertexWriter: x, y, z, T in mm, in the order ACTS found them).
+Reads <dir>/event<N:09>-tracks.csv (CsvTrackParameterReader: perigee parameters, mm) and writes the vertices
+found to <dir>/event<N:09>-vertices.csv (CsvVertexWriter: x, y, z, T in mm, in the order ACTS found them). x and y: from
+the tracks' perigee line, which ACTS seeds on (the field map is read there too, not shifted by the beam position).
 """
 import argparse
 import os
@@ -25,7 +26,6 @@ def main():
     parser.add_argument("--bz_tesla", type=float, default=None, help="uniform field, T (without --field_map)")
     parser.add_argument("--field_map", default=None, help="ACTS text field map (mm, T), as the worker loads it")
     parser.add_argument("--field_map_kind", default="xyz", choices=("xyz", "rz"))
-    parser.add_argument("--beamspot", type=float, nargs=3, required=True, help="the tracks' perigee reference, mm")
     args = parser.parse_args()
     if args.bz_tesla is None and args.field_map is None:
         parser.error("--bz_tesla or --field_map is needed")
@@ -35,7 +35,7 @@ def main():
     sequencer = acts.examples.Sequencer(numThreads=1, logLevel=level, trackFpes=False)   # no FPE-mask summary
     sequencer.addReader(acts.examples.CsvTrackParameterReader(
         level=level, inputDir=args.directory, inputStem="tracks", outputTrackParameters="tracks",
-        beamspot=args.beamspot))
+        beamspot=[0.0, 0.0, 0.0]))
     sequencer.addAlgorithm(acts.examples.AdaptiveMultiVertexFinderAlgorithm(
         level=level, inputTrackParameters="tracks", outputProtoVertices="protovertices",
         outputVertices="vertices", seedFinder=acts.examples.VertexSeedFinder.GaussianSeeder, bField=field))

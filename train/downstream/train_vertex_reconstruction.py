@@ -114,7 +114,7 @@ def main():
         # each value converted as the command line would be (e.g. run_num: 2 -> "2")
         types = {a.dest: a.type for a in parser._actions}
         parser.set_defaults(**{
-            k: os.path.join(base, os.path.expanduser(v)) if k in path_keys and isinstance(v, str)
+            k: os.path.join(base, os.path.expanduser(v)) if k in path_keys and v and isinstance(v, str)
             else types[k](v) if types[k] is not None and v is not None else v
             for k, v in run.items() if k in types and k not in ("eventnumber", "run_num")})
     args = parser.parse_args()

@@ -64,14 +64,22 @@ void from_json(const nlohmann::json& j, TGeoCylinderDiscSplitter::Config& cdc) {
   cdc.discRadialSegments = j.at("geo-tgeo-disc-nr-segs");
 }
 
-// enum specialization by nlohman library
-NLOHMANN_JSON_SERIALIZE_ENUM(Acts::BinningType,
-                             {
-                                 {Acts::BinningType::equidistant, "equidistant"},
-                                 {Acts::BinningType::arbitrary, "arbitrary"},
-                             })
-
 }  // namespace ActsPlugins
+
+namespace Acts {
+
+/// A binning type by its name or number (in BinningType's namespace, where nlohmann::json looks for it)
+void from_json(const nlohmann::json& j, BinningType& type) {
+  if (j.is_number_integer() && (j == 0 || j == 1)) {
+    type = j == 0 ? equidistant : arbitrary;
+  } else if (j == "equidistant" || j == "arbitrary") {
+    type = j == "equidistant" ? equidistant : arbitrary;
+  } else {
+    throw std::invalid_argument("unknown binning type " + j.dump());
+  }
+}
+
+}  // namespace Acts
 
 namespace tgeo_geometry {
 
@@ -369,7 +377,9 @@ std::shared_ptr<const TrackingGeometry> buildTGeoDetector(
   }
 
   // Import the file from
-  TGeoManager::Import(config.fileName.c_str());
+  if (TGeoManager::Import(config.fileName.c_str()) == nullptr) {
+    throw std::invalid_argument("cannot read the TGeo geometry " + config.fileName);
+  }
 
   auto layerBuilderConfigs = makeLayerBuilderConfigs(config, logger);
 

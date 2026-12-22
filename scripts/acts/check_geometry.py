@@ -5,7 +5,7 @@ check_geometry.py: check a detector's ACTS geometry and material map, inside the
     singularity exec acts-base-48.2.0.sif acts-python scripts/acts/check_geometry.py \
         --geometry <tgeo.root> --geometry_config <config.json> [--material_map <material.json>]
 
-Prints surfaces per ACTS volume, how many carry material and material-map entries that found no surface, with
+Prints surfaces per ACTS volume, how many carry material and material-map entries without a surface or material, with
 ACTS's full build log.
 """
 import argparse
@@ -39,11 +39,13 @@ def main():
     surfaces = []
     geometry.visitSurfaces(surfaces.append, False)
     by_volume, with_material, ids_with_material = collections.Counter(), collections.Counter(), set()
+    ids = set()                     # every surface's
     for surface in surfaces:
         gid = geometry_id(surface)
         vol, app, sen = gid[0], gid[3], gid[4]
         kind = "sensitive" if sen else ("approach" if app else "layer/other")
         by_volume[(vol, kind)] += 1
+        ids.add(gid)
         if surface.surfaceMaterial is not None:
             with_material[(vol, kind)] += 1
             ids_with_material.add(gid)
@@ -56,11 +58,14 @@ def main():
         with open(args.material_map) as f:
             entries = json.load(f)["Surfaces"]["entries"]
         keys = ("volume", "boundary", "layer", "approach", "sensitive", "extra")
-        unmatched = [e for e in entries if tuple(e.get(k, 0) for k in keys) not in ids_with_material]
-        print(f"material map: {len(entries)} surface entries, {len(entries) - len(unmatched)} landed on a surface, "
-              f"{len(unmatched)} found none")
-        for e in unmatched[:20]:
-            print("  no surface for", {k: e.get(k) for k in keys})
+        gid_of = lambda e: tuple(e.get(k, 0) for k in keys)  # noqa: E731
+        unmatched = [e for e in entries if gid_of(e) not in ids]
+        bare = [e for e in entries if gid_of(e) in ids - ids_with_material]
+        print(f"material map: {len(entries)} surface entries, {len(entries) - len(unmatched)} have a surface "
+              f"({len(bare)} of them without material), {len(unmatched)} have none")
+        for what, some in (("no surface for", unmatched), ("no material on", bare)):
+            for e in some[:20]:
+                print(f"  {what}", {k: e.get(k) for k in keys})
     return 0
 
 

@@ -162,7 +162,7 @@ def checks(record_a, record_b, window=0.25, target=0.8, sv_loss=0.1, spread=(0.8
     lines = [(f"PV within {window} cm in z, {100 * s:.2f} +- {100 * s_error:.2f}%, at least {100 * target:.0f}%",
               verdict(s, s_error, low=target)),
              (f"better than the baseline by {100 * difference:+.2f}%, more than twice the error {100 * error:.2f}%",
-              "pass" if difference > 2 * error else "fail"),
+              "can't tell" if not np.isfinite([difference, error]).all() else "pass" if difference > 2 * error else "fail"),
              (f"real SVs {n_b} of the baseline's {n_a}, at most {100 * sv_loss:.0f}% lost",
               verdict(margin.sum(), margin.std() * np.sqrt(len(margin)), low=0.0) if n_a else "can't tell")]
     for name, residual, sigma in pulls:

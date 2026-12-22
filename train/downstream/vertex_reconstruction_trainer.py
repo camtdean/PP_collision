@@ -508,10 +508,11 @@ class DownstreamTrainer():
                 beam = yaml.safe_load(f).get("beam_position_cm")
         return tuple(beam or inspect.signature(vertexing.detector.Detector.__init__).parameters["beam_position"].default)
 
-    def _truth_labels(self, reg, label, mask):
+    def _truth_labels(self, reg, label, mask, beam_shift=(0.0, 0.0)):
         """get_vertex_label over the hits whose particle starts within params.truth_radius of the beam line (padded
-        rows excluded: their zeros would pass); the truth PV: the origin shared by the most particles."""
-        beam = self._beam_position()
+        rows excluded: their zeros would pass); the truth PV: the origin shared by the most particles. beam_shift (x, y) cm:
+        how far the beam line of these events was moved."""
+        beam = [b + shift for b, shift in zip(self._beam_position(), beam_shift, strict=True)]
         return get_vertex_label(reg, particle_id=label, valid_tracks=(torch.hypot(
             reg[..., 3] - beam[0], reg[..., 4] - beam[1]) < self.params.truth_radius) & mask)
 
@@ -632,7 +633,10 @@ class DownstreamTrainer():
             self.val_cached, self.val_data_loader = True, self._cached_loader(
                 cache_val, self.val_data_loader.dataset, self.params.local_valid_batch_size, shuffle=False)
         if get("val_on_train", False):
-            self.val_cached, self.val_data_loader = self.train_cached, self.train_data_loader
+            loader = self.train_data_loader                     # in the stored order
+            self.val_cached, self.val_data_loader = self.train_cached, torch.utils.data.DataLoader(
+                loader.dataset, batch_size=int(self.params.local_valid_batch_size), num_workers=self.params.num_data_workers,
+                collate_fn=loader.collate_fn)
 
         # resuming: the checkpoint's head settings where this run sets none
         self.setup_pure_vertexing(torch.load(resume, map_location="cpu", weights_only=False).get(
@@ -904,7 +908,7 @@ class DownstreamTrainer():
             """The tracks of these batches (the background thread)."""
             t0 = time.perf_counter()
             for r in records:
-                r["truth"] = self._truth_labels(r["reg"], r["label"], r["mask"])
+                r["truth"] = self._truth_labels(r["reg"], r["label"], r["mask"], hits.get("beam_shift", (0.0, 0.0)))
             inputs = vertexing.head_inputs(records, self.vertex_head.tracks.min_hits)
             truth = vertexing.batch_truth(inputs, records)
             t1 = time.perf_counter()

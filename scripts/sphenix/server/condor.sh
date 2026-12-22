@@ -18,8 +18,8 @@ cat > "$WORK/condor/tpcpp.sub" <<EOF
 universe       = vanilla
 executable     = /bin/bash
 seed           = \$(Process) + ${SEED_BASE:-1}
-arguments      = $HERE/generate.sh $WORK $PER_JOB $WORK/out/spacepoints_\$(Process).root \$INT(seed)
-environment    = "TPCPP_STEP=run SL7_IMAGE=${SL7_IMAGE:-/cvmfs/sphenix.sdcc.bnl.gov/singularity/rhic_sl7.sif}"
+arguments      = "'$HERE/generate.sh' '$WORK' $PER_JOB '$WORK/out/spacepoints_\$(Process).root' \$INT(seed)"
+environment    = "TPCPP_STEP=run 'SL7_IMAGE=${SL7_IMAGE:-/cvmfs/sphenix.sdcc.bnl.gov/singularity/rhic_sl7.sif}'"
 getenv         = false
 request_memory = ${REQUEST_MEMORY:-4GB}
 output         = $WORK/condor/\$(Process).out

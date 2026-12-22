@@ -549,14 +549,15 @@ t_1 = \frac{b d_2 - d_1}{1 - b^2},\quad t_2 = \frac{d_2 - b d_1}{1 - b^2},\qquad
 $$
 
 and the seed is the midpoint of those two points. A seed passes if $\lvert\mathbf{x}_\perp\rvert < 40$ cm,
-$\lvert z_1 - z_2\rvert < 1$ cm, DCA $< 0.5$ cm and its distance from the PV $> 0.2$ cm (all soft). The 6
-(`max_sv_per_event`) passing seeds with the smallest DCA are kept.
+$\lvert z_1 - z_2\rvert < 1$ cm, DCA $< 0.5$ cm and its distance from the PV $> 0.2$ cm (all soft). The 32
+(`sv_max_seeds`) passing seeds with the smallest DCA are fitted.
 
 **3. Fit.** Each seed is fitted on its own (§9 with `shared=False`, guarded 3D impact) with its pair and the
 candidates of $\chi^2 \le 9$ at the seed (soft).
 
 **4. Selection.** Kept if at least 2 linked tracks have $\chi^2 < 18.42$, ndf $> 0$, $\chi^2/\text{ndf} \le 10$ and
-decay length $> 0.2$ cm. Of SVs closer than 0.1 cm to each other only the lowest $\chi^2/\text{ndf}$ is kept.
+decay length $> 0.2$ cm. Of SVs closer than 0.1 cm to each other only the lowest $\chi^2/\text{ndf}$ is kept;
+of the rest, the 6 (`max_sv_per_event`) with the smallest seed DCA.
 
 **5. Outputs** (KFParticle-style topology). With $\mathbf{L} = \mathbf{x}_\text{SV} - \mathbf{x}_\text{PV}$,
 $\hat{\mathbf{L}} = \mathbf{L}/L$, and the tracks of weight $\ge 0.5$:

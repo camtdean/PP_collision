@@ -23,7 +23,7 @@ python scripts/sphenix/spacepoints_to_dataset.py --in <work dir>/out/spacepoints
 
 | file | what |
 | --- | --- |
-| `server/generate.sh` | macros at 661f781, patched macro, SpacepointDumper build, then the run in `<work dir>/run/<output name>`; ana.435 is SL7-only, so the build and run go inside the SL7 container (`SL7_IMAGE`); optional seed (else /dev/urandom) |
+| `server/generate.sh` | macros at 661f781, patched macro, SpacepointDumper build, then the run in its own `<work dir>/run/<output name>.XXXXXX`; ana.435 is SL7-only, so the build and run go inside the SL7 container (`SL7_IMAGE`); optional seed (else /dev/urandom) |
 | `server/condor.sh` | prepares once, then submits `generate.sh` runs as HTCondor jobs (seed `SEED_BASE` + job, `REQUEST_MEMORY`), logs in `<work dir>/condor` |
 | `server/patch_macro.py` | the standard `Fun4All_G4_sPHENIX.C` with Pythia8 (`phpythia8_detroit_minBias.cfg`), the seed from `$TPCPP_SEED`, the pp beam parameters (vertex width 120 um, 120 um, 10 cm) and SpacepointDumper; exact-match edits only |
 | `server/SpacepointDumper/` | `SubsysReco`: per event the TPC clusters (ADC, global x y z, layer) with the truth particle of each (most energy: track and parent id, PDG, momentum, energy, charge, production vertex), the truth PV and the `SvtxVertexMap` vertices |

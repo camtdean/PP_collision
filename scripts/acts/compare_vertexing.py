@@ -99,7 +99,7 @@ def load_events(col, tracks, origin_tolerance):
     _, starts = np.unique(col["batch_idx"][order], return_index=True)
     events = []
     for hits in np.split(order, starts[1:]):
-        keep = (label[hits] != -999999) & ((label[hits] != -1) if tracks == "pred_assignment" else True)
+        keep = (label[hits] != -999999) & (label[hits] != (-1 if tracks == "pred_assignment" else 0))
         if not keep.any():
             continue
         _, slot = np.unique(label[hits][keep], return_inverse=True)
@@ -179,13 +179,12 @@ def acts_vertices(head, outs):
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "acts_vertexing.py")
         detector = head.tracks.detector
         field = ["--field_map", detector.field_map, "--field_map_kind", detector.field_map_kind] if detector.field_map else []
-        beamspot = [str(v) for v in head.tracks.acts.worker_config()["reference"]]       # the perigee reference, mm
-        subprocess.run([*command, script, tmp, "--bz_tesla", str(detector.Bz), *field, "--beamspot", *beamspot], check=True)
+        subprocess.run([*command, script, tmp, "--bz_tesla", str(detector.Bz), *field], check=True)
         found = []
         for e in range(len(outs)):
             with open(os.path.join(tmp, f"event{e:09d}-vertices.csv"), newline="") as f:
                 found.append([[float(r[k]) for k in "xyz"] for r in csv.DictReader(f)])
-    first = np.array([v[0] if v else [np.nan] * 3 for v in found]).reshape(-1, 3) / vh.MM_PER_CM
+    first = np.array([v[0] if v else [np.nan] * 3 for v in found]).reshape(-1, 3) / vh.MM_PER_CM + [*detector.beam_position, 0.0]
     return first, np.array([len(v) for v in found])
 
 
@@ -231,16 +230,16 @@ def residual_panels(row, tracks, runs, limit, what, unit):
 
 def sv_counts(ax, tracks, n_found, n_true, n_findable, n_matched):
     """Histogram of SVs per event: the true ones, the findable true ones (>= 2 candidate tracks), HybridVertexHead's and
-    those matched to a true SV."""
+    those matched to a true SV; the last bin: 5 or more."""
     max_sv = 5
     edges = np.arange(-0.5, max_sv + 1.5, 1)
     ax.set_xlim(-0.5, max_sv + 0.5)
-    ax.set_xticks(np.arange(max_sv + 1))
-    ax.hist(n_true, bins=edges, label=f"true SVs ({n_true.sum()})", histtype="step", lw=1.2, color="black")
-    ax.hist(n_findable, bins=edges, label=f"true SVs, findable: >= 2 candidate tracks ({n_findable.sum()})",
+    ax.set_xticks(np.arange(max_sv + 1), [*map(str, range(max_sv)), f"{max_sv}+"])
+    ax.hist(np.minimum(n_true, max_sv), bins=edges, label=f"true SVs ({n_true.sum()})", histtype="step", lw=1.2, color="black")
+    ax.hist(np.minimum(n_findable, max_sv), bins=edges, label=f"true SVs, findable: >= 2 candidate tracks ({n_findable.sum()})",
             **STYLE["truth"])
-    ax.hist(n_found, bins=edges, label=f"{SV_ALL} ({n_found.sum()})", **STYLE[SV_ALL])
-    ax.hist(n_matched, bins=edges, label=f"{SV_MATCHED} ({n_matched.sum()})", **STYLE[SV_MATCHED])
+    ax.hist(np.minimum(n_found, max_sv), bins=edges, label=f"{SV_ALL} ({n_found.sum()})", **STYLE[SV_ALL])
+    ax.hist(np.minimum(n_matched, max_sv), bins=edges, label=f"{SV_MATCHED} ({n_matched.sum()})", **STYLE[SV_MATCHED])
     ax.set_xlabel("SVs per event")
     ax.set_ylabel("events")
     ax.set_yscale("log")

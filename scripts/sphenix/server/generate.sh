@@ -4,7 +4,7 @@
 #   server/generate.sh <work dir> [events (1000)] [output (<work dir>/spacepoints.root)] [seed (/dev/urandom)]
 # Self-contained: this folder (scripts/sphenix/server) is all the sPHENIX server needs. Prepare: the macros at the
 # pinned commit in <work dir>/macros, the patched macro <work dir>/Fun4All_TPCpp.C, SpacepointDumper built into
-# <work dir>/install. Run: the macro in <work dir>/run/<output name>. ana.435 is an SL7 build (gcc-12.1.0), so the build
+# <work dir>/install. Run: the macro in its own <work dir>/run/<output name>.XXXXXX. ana.435 is an SL7 build (gcc-12.1.0), so the build
 # and the run are inside the SL7 container (SL7_IMAGE, default below). TPCPP_STEP=prepare|run does one step only
 # (condor.sh: prepare once, then many runs). Then, where uproot and mmap_ninja are installed:
 #   python scripts/sphenix/spacepoints_to_dataset.py --in <output> [...] --out <data_root> --split test
@@ -53,10 +53,10 @@ set -u
 export ROOT_INCLUDE_PATH=$WORK/macros/detectors/sPHENIX:$WORK/macros/common:${ROOT_INCLUDE_PATH:-}
 [[ -z $SEED ]] || export TPCPP_SEED=$SEED
 
-# own directory per output: the macro writes its side files beside its plain-name outputFile
+# own directory per run: the macro writes its side files beside its plain-name outputFile
 name=$(basename "$OUTPUT" .root)
-mkdir -p "$WORK/run/$name"
-cd "$WORK/run/$name"
+mkdir -p "$WORK/run"
+cd "$(mktemp -d "$WORK/run/$name.XXXXXX")"
 root -b -q "$WORK/Fun4All_TPCpp.C($EVENTS, \"\", \"$name.root\")"   # (nEvents, inputFile (unused), outputFile)
-[[ $OUTPUT == "$PWD/$name.root" ]] || mv "$name.root" "$OUTPUT"
+mv "$name.root" "$OUTPUT"
 echo "wrote $OUTPUT"
