@@ -107,6 +107,12 @@ def check_fingerprint(a, b, ignore=()):
         raise ValueError("made differently: " + ", ".join(different))
 
 
+def shared_events(a, b):
+    """The number of events that two lists of ranges (TrackExport.ranges) both hold."""
+    return sum(max(0, min(last, end) - max(first, start)) for *data, first, last in a for *other, start, end in b
+               if data == other)
+
+
 # ------------------------------------------------------------------------------------------------
 # Files: part_<n>.pt, each some events' tracks one after another with their numbers per event, and meta.json, written last
 # ------------------------------------------------------------------------------------------------
@@ -195,7 +201,8 @@ class TrackExport:
         features: read the features too, where there are any.
 
     Attributes: fingerprint (the first export's), feature_dim (0: none), has_truth (False:
-    an export has none, all its truth unknown).
+    an export has none, all its truth unknown), ranges (per export with events in use: split, data_root, first, last: the
+    dataset's events they are).
     """
     def __init__(self, paths, first=0, last=None, features=True):
         metas = [self._meta(path) for path in paths]
@@ -214,8 +221,12 @@ class TrackExport:
             {"features": [0.0] * self.feature_dim} if self.feature_dim else {})},
             **{"n_" + key: {key: _NAN3} for key in _EVENT_TRUTH}}
         first, last, _ = slice(first, last).indices(sum(meta["n_events"] for meta in metas))
-        parts, at = [], 0
+        parts, at, self.ranges = [], 0, []
         for path, meta in zip(paths, metas, strict=True):
+            settings, used = meta["fingerprint"]["settings"], (max(first, at), min(last, at + meta["n_events"]))
+            if "events" in settings and used[0] < used[1]:
+                self.ranges.append([settings.get("split"), settings.get("data_root"),
+                                    *(settings["events"][0] + event - at for event in used)])
             for k, (n_events, n_tracks) in enumerate(meta["shards"]):
                 shard = self._shard(os.path.join(path, f"part_{k:05d}.pt"), n_events, n_tracks)
                 parts.append(self._cut(shard, max(0, first - at), max(0, min(n_events, last - at))))
@@ -258,6 +269,10 @@ class TrackExport:
 
     def __len__(self):
         return len(self._data["n_tracks"])
+
+    def unknown_share(self):
+        """The share of tracks without a true particle (track_pv -2)."""
+        return (self._data["track_pv"][:-1] == -2).double().mean().item()
 
     def to(self, device):
         """Moves the data to device; batch() then gives its tensors there."""

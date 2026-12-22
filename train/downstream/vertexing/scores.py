@@ -7,6 +7,21 @@ import numpy as np
 _SV_KEYS = ("sv_event", "sv_length_residual", "sv_length_sigma")        # one entry per real SV, the others per event
 
 
+def match_svs(valid, members, track_sv, n_sv):
+    """
+    Reconstructed SVs (K) against the true ones (n_sv): real when they share >= 2 tracks, one per true SV (the first).
+
+    Args: valid (B, K); members (B, K, T) each one's tracks; track_sv (B, T) each track's true SV (-1: none).
+    Returns: real (B, K), the others being fakes; match (B, K) the true SV of the real ones.
+    """
+    if not n_sv:
+        return np.zeros_like(valid), np.zeros(valid.shape, int)
+    shared = np.where(valid[..., None], (members[:, :, None] & (track_sv[:, None, None] == np.arange(n_sv)[:, None])).sum(-1), 0)
+    match, real = shared.argmax(-1), shared.max(-1) >= 2
+    return real & ~((match[:, :, None] == match[:, None]) & real[:, None]
+                    & np.tri(valid.shape[1], k=-1, dtype=bool)).any(-1), match
+
+
 def event_record(out, truth):
     """
     The record of a batch of B events (dict of arrays).
@@ -17,8 +32,7 @@ def event_record(out, truth):
             true SV (-1: none); sv_position (B, S, 3) cm.
 
     Returns, per event: true_z (cm), has_pv, reco_z and sigma_z (NaN: no PV found), n_input_tracks, n_sv_true,
-    n_sv_real (the true SVs found: a reconstructed one has >= 2 of its tracks), n_sv_fake (the other reconstructed SVs,
-    also a second one on the same true SV); per real SV: sv_event, sv_length_residual (reconstructed - true decay length,
+    n_sv_real (the true SVs found, match_svs), n_sv_fake (the other reconstructed SVs); per real SV: sv_event, sv_length_residual (reconstructed - true decay length,
     cm; NaN without a true PV), sv_length_sigma (its stated error).
     """
     a = lambda t: t.detach().cpu().numpy()  # noqa: E731
@@ -30,16 +44,8 @@ def event_record(out, truth):
         "reco_z": np.where(found, a(out["vertex_estimate"])[:, 2], np.nan),
         "sigma_z": np.where(found, np.sqrt(a(out["vertex_covariance"])[:, 2, 2]), np.nan),
         "n_input_tracks": a(out["track_input_mask"]).sum(-1), "n_sv_true": np.isfinite(sv_position).all(-1).sum(-1)}
-    valid, members, track_sv = a(out["sv_is_valid"]), a(out["sv_track_mask"]), a(truth["track_sv"])
-    # tracks each reconstructed SV (K) shares with each true one (S)
-    shared = (members[:, :, None] & (track_sv[:, None, None] == np.arange(sv_position.shape[1])[:, None])).sum(-1)
-    shared = np.where(valid[..., None], shared, 0)
-    real = np.zeros_like(valid)
-    if shared.shape[2]:
-        match = shared.argmax(-1)
-        real = valid & (shared.max(-1) >= 2)
-        # one reconstructed SV per true one: the first
-        real &= ~((match[:, :, None] == match[:, None]) & real[:, None] & np.tri(valid.shape[1], k=-1, dtype=bool)).any(-1)
+    valid = a(out["sv_is_valid"])
+    real, match = match_svs(valid, a(out["sv_track_mask"]), a(truth["track_sv"]), sv_position.shape[1])
     record.update(n_sv_real=real.sum(-1), n_sv_fake=(valid & ~real).sum(-1))
     event, slot = real.nonzero()
     length = a(out["sv_displacement"])[event, slot]
@@ -123,3 +129,36 @@ def summary(record, window=0.25):
         f"PV z pull spread: {number(pull_spread(dz, record['sigma_z'][has_pv]))}",
         f"SVs: {real} real (of {true} true), {fake} fake",
         f"SV decay length pull spread: {number(pull_spread(record['sv_length_residual'], record['sv_length_sigma']))}"]
+
+
+def checks(record_a, record_b, window=0.25, target=0.8, sv_loss=0.1, spread=(0.8, 1.2)):
+    """
+    The design's success checks of a head b against the baseline a, on the same events: lines of text, each with pass, fail
+    or can't tell (within its error of the limit, or nothing to judge).
+
+    Args: window (cm): score's; target: the least S; sv_loss: the largest share of the real SVs lost; spread: the pull
+    spreads allowed.
+    """
+    def verdict(value, error, low=-np.inf, high=np.inf):
+        if not np.isfinite([value, error]).all() or min(abs(value - low), abs(value - high)) < error:
+            return "can't tell"
+        return "pass" if low <= value <= high else "fail"
+    statistic = lambda r: score(r, window)[0]  # noqa: E731
+    s, s_error = score(record_b, window)
+    difference, error = paired(record_a, record_b, statistic)
+    # b keeps enough real SVs: n_b - (1 - sv_loss) n_a >= 0, with its paired error
+    n_a, n_b = (r["n_sv_real"].sum() for r in (record_a, record_b))
+    margin = record_b["n_sv_real"] - (1 - sv_loss) * record_a["n_sv_real"]
+    pulls = [("PV z", (record_b["reco_z"] - record_b["true_z"])[record_b["has_pv"]], record_b["sigma_z"][record_b["has_pv"]]),
+             ("SV decay length", record_b["sv_length_residual"], record_b["sv_length_sigma"])]
+    lines = [(f"PV within {window} cm in z, {100 * s:.2f} +- {100 * s_error:.2f}%, at least {100 * target:.0f}%",
+              verdict(s, s_error, low=target)),
+             (f"better than the baseline by {100 * difference:+.2f}%, more than twice the error {100 * error:.2f}%",
+              "pass" if difference > 2 * error else "fail"),
+             (f"real SVs {n_b} of the baseline's {n_a}, at most {100 * sv_loss:.0f}% lost",
+              verdict(margin.sum(), margin.std() * np.sqrt(len(margin)), low=0.0) if n_a else "can't tell")]
+    for name, residual, sigma in pulls:
+        value, value_error = pull_spread(residual, sigma)
+        lines.append((f"{name} pull spread {value:.2f} +- {value_error:.2f}, {spread[0]} to {spread[1]}",
+                      verdict(value, value_error, *spread)))
+    return lines

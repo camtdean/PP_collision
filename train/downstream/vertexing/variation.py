@@ -1,6 +1,7 @@
 """
-variation.py: hits as a somewhat different detector would give them (alter_hits), to test how a vertex head trained on
-the simulation takes a beam elsewhere, a worse resolution or missing hits.
+variation.py: events as a somewhat different detector would give them, so that a vertex head trained on the simulation
+tolerates a beam elsewhere, a worse resolution or missing hits: tracks varied during training (vary_tracks), hits altered
+before the backbone to test it (alter_hits).
 """
 import math
 
@@ -58,3 +59,36 @@ def alter_hits(points, padding_mask, normalization, beam_shift=(0.0, 0.0), extra
     kept = torch.where(real, order, torch.inf).argsort(dim=1, stable=True)[:, :max(1, int(real.sum(dim=1).max()))]
     real = real.gather(1, kept)
     return new.gather(1, kept.unsqueeze(-1).expand(-1, -1, new.shape[-1])).masked_fill(~real.unsqueeze(-1), pad_value), real, kept
+
+
+def vary_tracks(inputs, truth, generator, error_scale, resolution=1.5, misstatement=0.1, beam=0.02, drop=0.1):
+    """
+    A batch of the vertex fit's tracks with a random change of each event.
+
+    Args:
+        inputs, truth: TrackBuilder's second dict and its truth (trackexport.TrackExport.batch's); not changed.
+        generator: of the random numbers, on their device.
+        error_scale: the TrackBuilder's track_error_scale, by which the stated errors exceed the measured ones.
+        resolution: the errors grow by a factor f from 1 to this (uniform in log f), and d0 and z0 are smeared to match.
+        misstatement: the stated errors alone are then up to this share too large or too small.
+        beam: the event moves by up to this in x and y (cm) while the beam line it is measured from stays.
+        drop: probability that a track is lost.
+    """
+    weight, perigee, used = inputs["weight"], inputs["perigee"].clone(), inputs["input"]
+    uniform = lambda *shape: torch.rand(shape, generator=generator, device=weight.device, dtype=weight.dtype)  # noqa: E731
+    n_events = len(weight)
+    f = resolution ** uniform(n_events, 1)
+    stated = f * (1 + misstatement) ** (2 * uniform(n_events, 1) - 1)
+    noise = torch.randn((*weight.shape, 2, 1), generator=generator, device=weight.device, dtype=weight.dtype)
+    root = torch.linalg.cholesky(inputs["covariance"][..., :2, :2]) / error_scale
+    perigee[..., :2] += (f ** 2 - 1).sqrt().unsqueeze(-1) * (root @ noise).squeeze(-1)
+    # a track moved by (x, y): its perigee to the fixed beam line slides along it
+    move = torch.cat([beam * (2 * uniform(n_events, 2) - 1), weight.new_zeros(n_events, 1)], -1).unsqueeze(1)
+    phi, theta = perigee[..., 2], perigee[..., 3]
+    perigee[..., 0] += -move[..., 0] * torch.sin(phi) + move[..., 1] * torch.cos(phi)
+    perigee[..., 1] -= (move[..., 0] * torch.cos(phi) + move[..., 1] * torch.sin(phi)) / torch.tan(theta)
+    kept = used & (uniform(*weight.shape) >= drop)
+    inputs = {**inputs, "perigee": torch.where(used.unsqueeze(-1), perigee, inputs["perigee"]),
+              "covariance": torch.where(used[..., None, None], inputs["covariance"] * (stated ** 2)[..., None, None],
+                                        inputs["covariance"]), "input": kept, "weight": weight * kept}
+    return inputs, {**truth, **{key: truth[key] + move.to(truth[key].dtype) for key in ("track_origin", "vertices", "sv_position")}}

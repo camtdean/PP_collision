@@ -19,14 +19,14 @@ go in the end bins) and <name>_secondary.png (SVs per event: the true ones, the 
 those of them matched to a true SV, the rest being fakes; the SV residual of all HybridVertexHead's SVs and of the matched
 ones, within --sv_range), and prints the PV error table and an SV summary.
 
-SV definitions (truth from the CSV; the same for both track sets):
-- a track's truth origin: the production vertex (vtx_x/y/z) of its majority truth particle (seg_target);
-- a true SV: a truth origin more than --origin_tolerance from the true PV shared by >= 2 tracks of the set (so it
-  counts only tracks the set has: with finder tracks, reconstructed ones); its radius: from the beam line;
+SV definitions (truth from the CSV; the same for both track sets, and as eval_vertex_reconstruction.py --save_events'):
+- a track's truth origin: the production vertex (vtx_x/y/z) of the particle that owns most of its hits (seg_target);
+- a true SV: a truth origin of no primary vertex, more than --origin_tolerance from the true PV, shared by >= 2 tracks of
+  the set (so it counts only tracks the set has: with finder tracks, reconstructed ones; trackexport.track_truth);
 - candidate track: HybridVertexHead's displaced_mask (its SV candidate cuts);
 - findable: a true SV with >= 2 candidate tracks (the like-for-like truth for HybridVertexHead's SVs);
-- found: a HybridVertexHead SV whose tracks (weight >= 0.5) include >= 2 of the true SV's tracks; a HybridVertexHead SV is
-  matched when its tracks include >= 2 tracks of one true SV (the one with most of them);
+- matched: a HybridVertexHead SV whose tracks (weight >= 0.5) include >= 2 of a true SV's, one per true SV, which is
+  then found (scores.match_svs);
 - SV residual: matched SVs against their true SV's position; all SVs against their tracks' median truth origin (for
   an unmatched SV that is mostly the PV, so its residual says little).
 """
@@ -44,12 +44,15 @@ import torch
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
                                 "train", "downstream"))
 import vertexing as vh  # noqa: E402
+from vertexing.scores import match_svs  # noqa: E402
+from vertexing.trackexport import track_truth  # noqa: E402
 
 PARAMS = ("d0", "z0", "phi", "theta", "qop")
 TRACK_COLUMNS = ["trackId", *PARAMS, *(f"var_{a}" for a in PARAMS),
                  *(f"cov_{a}{b}" for a in PARAMS for b in PARAMS if a != b)]   # CsvTrackParameterReader's columns
 COLUMNS = ("batch_idx", "E_norm", "eta_norm", "phi_norm", "r_norm", "pred_assignment", "seg_target", "reco_vtx_x",
-           "reco_vtx_y", "reco_vtx_z", "test_truth_vtx_x", "test_truth_vtx_y", "test_truth_vtx_z", "vtx_x", "vtx_y", "vtx_z")
+           "reco_vtx_y", "reco_vtx_z", "test_truth_vtx_x", "test_truth_vtx_y", "test_truth_vtx_z", "test_truth_pv_index",
+           "vtx_x", "vtx_y", "vtx_z")
 TRACK_KEYS = ("track_parameters", "track_covariance", "track_weight", "track_input_mask", "displaced_mask")
 SV_TRACK_KEYS = ("sv_track_mask", "sv_track_weight")
 
@@ -83,11 +86,12 @@ def read_columns(path, max_events):
 
 def load_events(col, tracks, origin_tolerance):
     """Per event with at least one track: its batch_idx, a function giving (class_probs, mask_probs, points,
-    padding_mask) as HybridVertexHead takes them (built on demand), the true PV, the eval's PV (cm), per track slot its
-    truth origin (S, 3) cm and its true SV (S,) (index, -1: none)."""
+    padding_mask) as HybridVertexHead takes them (built on demand), the true PV, the eval's PV (cm) and the truth
+    of its track slots (trackexport.track_truth)."""
     label = np.where(np.isnan(col[tracks]), -999999, col[tracks]).astype(np.int64)
     truth_id = np.where(np.isnan(col["seg_target"]), 0, col["seg_target"]).astype(np.int64)
-    origin_all = np.stack([col[f"vtx_{a}"] for a in "xyz"], axis=1)
+    hit_vertex = np.where(np.isnan(col["test_truth_pv_index"]), -1, col["test_truth_pv_index"]).astype(np.int64)
+    origin = np.stack([col[f"vtx_{a}"] for a in "xyz"], axis=1)
     points = np.stack([col[k] for k in ("E_norm", "eta_norm", "phi_norm", "r_norm")], axis=1)
     true_vertex = np.stack([col[f"test_truth_vtx_{a}"] for a in "xyz"], axis=1)
     eval_vertex = np.stack([col[f"reco_vtx_{a}"] for a in "xyz"], axis=1)
@@ -99,21 +103,12 @@ def load_events(col, tracks, origin_tolerance):
         if not keep.any():
             continue
         _, slot = np.unique(label[hits][keep], return_inverse=True)
-        # per track slot: its majority truth particle's production vertex (first such hit)
-        ids_kept, origin_kept = truth_id[hits][keep], origin_all[hits][keep]
-        origin = np.full((slot.max() + 1, 3), np.nan)
-        for t in range(slot.max() + 1):
-            ids, counts = np.unique(ids_kept[slot == t], return_counts=True)
-            origin[t] = origin_kept[np.flatnonzero((slot == t) & (ids_kept == ids[counts.argmax()]))[0]]
-        # true SVs: displaced origins (equal to 1e-4 cm) shared by >= 2 tracks
-        displaced = np.isfinite(origin).all(axis=1) & (np.linalg.norm(origin - true_vertex[hits[0]], axis=1)
-                                                       > origin_tolerance)
-        true_sv = np.full(len(origin), -1)
-        if displaced.any():
-            _, inverse, counts = np.unique(np.round(origin[displaced] / 1e-4), axis=0, return_inverse=True,
-                                           return_counts=True)
-            inverse = inverse.reshape(-1)
-            true_sv[displaced] = np.where(counts[inverse] >= 2, (np.cumsum(counts >= 2) - 1)[inverse], -1)
+        track = np.zeros(len(hits), dtype=np.int64)
+        track[keep] = slot
+        pv = true_vertex[hits[:1]]
+        truth = track_truth(*map(torch.tensor, (track, keep, truth_id[hits], origin[hits], hit_vertex[hits],
+                                                pv[np.isfinite(pv).all(axis=1)])), slot.max() + 1,
+                            sv_min_distance=origin_tolerance)
 
         def inputs(hits=hits, keep=keep, slot=slot):
             mask = torch.zeros(1, len(hits), slot.max() + 1)
@@ -122,8 +117,7 @@ def load_events(col, tracks, origin_tolerance):
             class_probs[..., 1] = 1.0       # every track counts fully, as for ACTS
             return (class_probs, mask, torch.tensor(points[hits], dtype=torch.float32)[None],
                     torch.ones(1, len(hits), dtype=torch.bool))
-        events.append((int(col["batch_idx"][hits[0]]), inputs, true_vertex[hits[0]], eval_vertex[hits[0]], origin,
-                       true_sv))
+        events.append((int(col["batch_idx"][hits[0]]), inputs, true_vertex[hits[0]], eval_vertex[hits[0]], truth))
     return events
 
 
@@ -143,36 +137,25 @@ def run_chunk(head, inputs):
 def secondary_vertices(outs, events):
     """HybridVertexHead's SVs against the true ones: per event the number found, true, findable (>= 2 candidate tracks) and
     matched (E,); the residuals (N, 3) cm of all SVs (against their tracks' median truth origin) and of the matched
-    ones (against their true SV); the true SVs found and the findable ones found."""
-    n_found, n_true, n_findable, n_matched, residual, matched_residual, found, found_findable = \
-        [], [], [], [], [], [], 0, 0
+    ones (against their true SV); the findable true SVs found."""
+    counts, residual, matched_residual, found_findable = [], [], [], 0
     for o, e in zip(outs, events, strict=True):
-        valid = o["sv_is_valid"][0].numpy()
-        masks = o["sv_track_mask"][0].numpy().astype(bool)
-        candidate = o["displaced_mask"][0].numpy().astype(bool)
-        origin, true_sv = e[4], e[5]
-        n_found.append(int(valid.sum()))
-        n_true.append(int(true_sv.max(initial=-1)) + 1)
-        findable = [(candidate & (true_sv == t)).sum() >= 2 for t in range(n_true[-1])]
-        n_findable.append(sum(findable))
-        n_matched.append(0)
-        for k in np.flatnonzero(valid):
+        valid, members, candidate = (o[key].numpy().astype(bool) for key in ("sv_is_valid", "sv_track_mask", "displaced_mask"))
+        origin, track_sv, position = (e[4][key].numpy() for key in ("track_origin", "track_sv", "sv_position"))
+        real, match = match_svs(valid, members, track_sv[None], len(position))
+        findable = np.array([(candidate[0] & (track_sv == t)).sum() >= 2 for t in range(len(position))], dtype=bool)
+        counts.append((valid.sum(), len(position), findable.sum(), real.sum()))
+        for k in np.flatnonzero(valid[0]):
             estimate = o["sv_estimate"][0, k].double().numpy()
-            tracks = origin[masks[k]]
+            tracks = origin[members[0, k]]
             tracks = tracks[np.isfinite(tracks).all(axis=1)]
             if len(tracks):
                 residual.append(estimate - np.median(tracks, axis=0))
-            ids = true_sv[masks[k]]
-            ids = ids[ids >= 0]
-            if len(ids) and np.bincount(ids).max() >= 2:
-                n_matched[-1] += 1
-                matched_residual.append(estimate - origin[true_sv == np.bincount(ids).argmax()][0])
-        for t in range(n_true[-1]):
-            hit = any((masks[k] & (true_sv == t)).sum() >= 2 for k in np.flatnonzero(valid))
-            found += hit
-            found_findable += hit and findable[t]
-    return (np.array(n_found), np.array(n_true), np.array(n_findable), np.array(n_matched),
-            np.array(residual).reshape(-1, 3), np.array(matched_residual).reshape(-1, 3), found, found_findable)
+            if real[0, k]:
+                matched_residual.append(estimate - position[match[0, k]])
+                found_findable += int(findable[match[0, k]])
+    return (*np.array(counts, dtype=int).reshape(-1, 4).T, np.array(residual).reshape(-1, 3),
+            np.array(matched_residual).reshape(-1, 3), found_findable)
 
 
 def acts_vertices(head, outs):
@@ -287,7 +270,7 @@ def main():
     parser.add_argument("--out", help="output folder (default: compare/ beside the CSV's folder)")
     parser.add_argument("--range", type=float, default=1.0, help="plotted PV residual range, cm (3D: 1.5x)")
     parser.add_argument("--sv_range", type=float, default=2.0, help="plotted SV residual range, cm (3D: 1.5x)")
-    parser.add_argument("--origin_tolerance", type=float, default=0.1, help="cm: a displaced truth origin (true SV)")
+    parser.add_argument("--origin_tolerance", type=float, default=0.1, help="cm: a true SV's least distance from the true PV")
     parser.add_argument("--chunk_events", type=int, default=32, help="events per HybridVertexHead call (as the eval)")
     args = parser.parse_args()
     out_dir = args.out or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(args.csv))), "compare")
@@ -330,7 +313,7 @@ def main():
         for e, o, a, n in zip(events, outs, acts, n_found, strict=True):
             rows.append([e[0], tracks, int((o["track_weight"][0] > 0).sum()), *e[2], *e[3],
                          *o["vertex_estimate"][0].double().tolist(), int(o["vertex_fallback_step"]),
-                         int(o["vertex_n_tracks"]), int(o["sv_is_valid"].sum()), int(e[5].max(initial=-1)) + 1,
+                         int(o["vertex_n_tracks"]), int(o["sv_is_valid"].sum()), len(e[4]["sv_position"]),
                          *a, int(n)])
 
     with open(reco_path, "w", newline="") as f:
@@ -351,10 +334,10 @@ def main():
           f"{'bias x':>7s} {'bias y':>7s} {'bias z':>7s} {'sig x':>7s} {'sig y':>7s} {'sig z':>7s}   (PV residual "
           "reco - true, cm: 3D error quantiles; bias = median, sig = standard deviation)", *table, sep="\n")
     print()
-    for tracks, (n, t, f, m, r, mr, found, found_findable) in sv.items():
+    for tracks, (n, t, f, m, r, mr, found_findable) in sv.items():
         median = lambda v: np.median(np.linalg.norm(v, axis=1)) if len(v) else float("nan")  # noqa: E731
         print(f"{tracks:7s} SVs: HybridVertexHead {n.sum()}, {m.sum()} matched to a true SV; true {t.sum()}, with >= 2 "
-              f"candidate tracks {f.sum()}; found {found} of all ({found / max(t.sum(), 1):.1%}), {found_findable} of "
+              f"candidate tracks {f.sum()}; found {m.sum()} of all ({m.sum() / max(t.sum(), 1):.1%}), {found_findable} of "
               f"those with >= 2 candidate tracks ({found_findable / max(f.sum(), 1):.1%}); residual median: matched "
               f"SVs to their true SV {median(mr):.3f} cm, all SVs to their tracks' truth origin {median(r):.3f} cm")
     print(f"\nwrote {reco_path}, {plot_path} and {sv_path}")

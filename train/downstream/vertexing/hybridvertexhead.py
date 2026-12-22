@@ -52,15 +52,13 @@ class HybridVertexHead(nn.Module):
     Args:
         find_secondary, refit_pv: SVs, and the PV refitted together with them (tracks shared).
         scorer: TrackScorer's settings: a network (self.scorer) scores each track for coming from a primary vertex and
-            scales its z0 error; None: none. Not together with learn_weights.
+            scales its z0 error; None: none.
     """
     def __init__(self, find_secondary: bool = True, refit_pv: bool = True, scorer: dict = None, **settings):
         super().__init__()
         unknown = sorted(set(settings) - self.setting_names())
         if unknown:
             raise TypeError(f"HybridVertexHead has no settings {unknown}")
-        if scorer is not None and settings.get("learn_weights"):
-            raise ValueError("scorer and learn_weights both weight the tracks: use one")
         part = lambda cls, *args: cls(*args, **{k: v for k, v in settings.items() if k in _setting_names(cls)})  # noqa: E731
         self.find_secondary, self.refit_pv = find_secondary, refit_pv
         detector = part(Detector)

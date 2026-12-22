@@ -218,13 +218,6 @@ def make_parser(description):
         help="PureVertexHead checkpoint written by train_vertex_reconstruction.py (its head settings are used)",
     )
     parser.add_argument(
-        "--vertex_checkpoint",
-        type=str,
-        default=None,
-        help="Trained HybridVertexHead checkpoint (train_vertex_reconstruction.py --vertex_method hybrid): its learned track "
-             "weights, gates and fallback scale (default: the untrained hybrid)",
-    )
-    parser.add_argument(
         "--track_scorer",
         type=str,
         default=None,
@@ -270,8 +263,8 @@ def parse_args(parser):
         if unknown:
             sys.exit(f"{run_config}: unknown option(s) {unknown}; valid: {sorted(known - {'help', 'run_config'})}")
         base = os.path.dirname(os.path.abspath(run_config))
-        path_keys = {"yaml_config", "pretrained_ckpt", "checkpoint", "checkpoint_dir", "pure_checkpoint", "vertex_checkpoint",
-                     "track_scorer", "csv_output_path", "data_root_test", "root_dir", "detector"}
+        path_keys = {"yaml_config", "pretrained_ckpt", "checkpoint", "checkpoint_dir", "pure_checkpoint", "track_scorer",
+                     "csv_output_path", "data_root_test", "root_dir", "detector"}
         # each value converted as the command line would be (e.g. run_num: 2 -> "2"; a list: each entry)
         types = {a.dest: a.type for a in parser._actions if a.type is not None}
         run = {k: v if k not in types or v is None else [types[k](x) for x in v] if isinstance(v, list)
@@ -289,13 +282,10 @@ def parse_args(parser):
     hybrid, pure = "hybrid" in args.vertex_method, "pure" in args.vertex_method
     if pure and not (args.pure_checkpoint and os.path.isfile(args.pure_checkpoint)):
         parser.error(f"--vertex_method pure needs --pure_checkpoint (an existing file): {args.pure_checkpoint}")
-    if args.vertex_checkpoint and not (hybrid and os.path.isfile(args.vertex_checkpoint)):
-        parser.error(f"--vertex_checkpoint needs --vertex_method hybrid and an existing file: {args.vertex_checkpoint}")
     if pure and not args.usepretrain:
         parser.error("--vertex_method pure needs the backbone features (not --no-pretrain)")
-    if args.track_scorer and not (hybrid and os.path.isfile(args.track_scorer) and not args.vertex_checkpoint):
-        parser.error("--track_scorer needs --vertex_method hybrid, an existing file and no --vertex_checkpoint: "
-                     f"{args.track_scorer}")
+    if args.track_scorer and not (hybrid and os.path.isfile(args.track_scorer)):
+        parser.error(f"--track_scorer needs --vertex_method hybrid and an existing file: {args.track_scorer}")
     if args.save_events and (args.no_output or not hybrid):
         parser.error("--save_events needs --vertex_method hybrid and output files (not --no_output)")
     return args
@@ -376,7 +366,6 @@ def main():
         save_csv=args.save_csv,
         csv_output_path=args.csv_output_path,
         pure_checkpoint_path=args.pure_checkpoint,
-        vertex_checkpoint_path=args.vertex_checkpoint,
         track_scorer_path=args.track_scorer,
         save_events=args.save_events,
     )

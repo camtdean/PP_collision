@@ -12,7 +12,6 @@ import torch.nn as nn
 
 from .helix_tools import MM_PER_CM
 from .hitfit import fit_hits
-from .trackweights import LearnedWeights
 
 STAND_IN_PERIGEE = (0.0, 0.0, 0.0, math.pi / 2, 1.0)         # of the slots the vertex fit does not use
 
@@ -27,9 +26,6 @@ class TrackBuilder(nn.Module):
         use_acts: ACTS builds each track's perigee parameters and covariance.
         noise_pt_threshold (GeV), valid_radius (cm), min_hits: track usability cuts.
         track_error_scale: multiplies the track errors.
-        learn_weights: learnable per-track weight network, soft pT / beam-line gates and the Kalman fallback's
-            covariance scale (LearnedWeights; start at the plain fit); weight_hidden_dim, gate_width_pt (GeV),
-            gate_width_r (cm) configure them.
     """
     def __init__(
         self,
@@ -40,10 +36,6 @@ class TrackBuilder(nn.Module):
         valid_radius: float = 1.0,
         min_hits: int = 3,
         track_error_scale: float = 2.5,
-        learn_weights: bool = False,
-        weight_hidden_dim: int = 32,
-        gate_width_pt: float = 0.05,
-        gate_width_r: float = 0.2,
     ):
         super().__init__()
         self.detector, self.acts = detector, acts
@@ -52,9 +44,6 @@ class TrackBuilder(nn.Module):
         self.valid_radius = valid_radius
         self.min_hits = min_hits
         self.track_error_scale = track_error_scale
-        self.learn_weights = learn_weights
-        self.learned = LearnedWeights(weight_hidden_dim, noise_pt_threshold, valid_radius, gate_width_pt, gate_width_r,
-                                      acts.acts_kalman_fallback_covariance_scale) if learn_weights else None
 
     def start_acts(self):
         """Starts the ACTS worker in the background (with use_acts), so it is ready by the first forward pass."""
@@ -124,8 +113,8 @@ class TrackBuilder(nn.Module):
         lost = {"acts_failed": usable & ~ok}
         refit_failed = ok & ~refitted if self.acts.acts_kalman_refit else torch.zeros_like(ok)
         if self.acts.acts_kalman_refit:
-            scale = self.learned.fallback_scale() if self.learn_weights else self.acts.acts_kalman_fallback_covariance_scale
-            covariance = covariance * torch.where(refit_failed, scale, 1.0)[..., None, None]
+            covariance = covariance * torch.where(
+                refit_failed, self.acts.acts_kalman_fallback_covariance_scale, 1.0)[..., None, None]
             lost["acts_refit_failed"] = refit_failed & usable
         return parameters, covariance, refit_failed, lost
 
@@ -151,15 +140,8 @@ class TrackBuilder(nn.Module):
         has_sigma = (torch.isfinite(sigma).all(dim=-1) & (sigma > 0).all(dim=-1)
                      & torch.isfinite(covariance).all(dim=(-2, -1)))
         perigee = perigee.masked_fill(bad.unsqueeze(-1), float("nan"))
-        weight = class_probs[..., 1].double() * has_sigma
-        if self.learn_weights:
-            factor, passes, soft = self.learned(class_probs, perigee, pT, beam_dca)
-            quality = ~bad & has_sigma & passes                      # SVs too
-            # straight-through gates: hard cuts forward, sigmoid gradients backward
-            weight = weight * factor * (quality + soft - soft.detach())
-        else:
-            quality = ~bad & has_sigma & self._usable(pT, beam_dca)
-            weight = weight * quality
+        quality = ~bad & has_sigma & self._usable(pT, beam_dca)
+        weight = class_probs[..., 1].double() * quality
 
         # straight line of each track at its perigee; tracks without a fit get a finite stand-in (weight 0)
         d0, z0, phi, theta = perigee[..., 0], perigee[..., 1], perigee[..., 2], perigee[..., 3]

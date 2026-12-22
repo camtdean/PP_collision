@@ -4,8 +4,8 @@ vertex_reconstruction_trainer.py: HybridVertexHead after a trained track-finding
     frozen backbone -> frozen track finder -> HybridVertexHead (PV + SVs)
 
 Entry points: inference() (eval_vertex_reconstruction.py), export_tracks() (export_vertex_tracks.py: the vertex fit's
-tracks, for the training of a TrackScorer), train(). Truth is used only for scoring and training. Per-point CSV: track finding's columns (vtx_*: truth production vertex), reco_vtx_* (reconstructed PV)
-and test_* truth columns.
+tracks, for train_track_scorer.py), train() (PureVertexHead). Truth is used only for scoring and training. Per-point CSV:
+track finding's columns (vtx_*: truth production vertex), reco_vtx_* (reconstructed PV) and test_* truth columns.
 """
 
 import copy
@@ -40,7 +40,6 @@ from loss import (
     assign_points_to_masks,
     compute_vertex_metrics,
     compute_vertex_set_loss,
-    vertex_reg_loss,
 )
 from trackinghead import MambaAttentionHead
 from vertexing import HybridVertexHead
@@ -189,11 +188,9 @@ class DownstreamTrainer():
         
         self.params = params
         self.use_amp = bool(getattr(self.params, 'use_amp', True))
-        # how vertices are found: hybrid (HybridVertexHead), pure (PureVertexing); the eval runs each of
-        # vertex_methods, training the first
+        # how the eval finds vertices, each of: hybrid (HybridVertexHead), pure (PureVertexing)
         methods = getattr(self.params, "vertex_method", None) or "hybrid"
         self.vertex_methods = [methods] if isinstance(methods, str) else list(methods)
-        self.vertex_method = self.vertex_methods[0]
         print("running on rank {} with world size {}".format(self.world_rank, self.world_size))
 
 
@@ -413,42 +410,31 @@ class DownstreamTrainer():
             dist.destroy_process_group()
         print("Cleanup complete. All resources released.")
 
-    def _trained_head(self, method=None):
-        """The module a method's (default vertex_method) checkpoint holds: PureVertexHead for pure, else
-        HybridVertexHead."""
-        head = self.pure_vertex.head if (method or self.vertex_method) == "pure" else self.vertex_head
-        return getattr(head, "module", head)          # DDP-wrapped or not
-
-    def _save_checkpoint(self, filename, epoch, is_best, loss, method=None):
-        """The method's (default vertex_method) trained head's weights (_trained_head; the backbone and track head
-        stay frozen) and, in training, its optimizer, scheduler, bests and early-stopping count (train_state), with
-        vertex_method and the run's params, to params.checkpoint_dir/filename."""
-        method = method or self.vertex_method
-        state = getattr(self, "train_state", {}).get(method, {})
-        checkpoint = {"epoch": epoch, "model_state_dict": self._trained_head(method).state_dict(),
+    def _save_checkpoint(self, filename, epoch, is_best, loss):
+        """PureVertexHead's weights (the backbone stays frozen) and, in training, its optimizer, scheduler, bests and
+        early-stopping count (train_state), with the run's params, to params.checkpoint_dir/filename."""
+        state = getattr(self, "train_state", {})
+        checkpoint = {"epoch": epoch, "model_state_dict": self.pure_vertex.head.state_dict(),
                       "best_loss": state.get("best_loss"), "best_pv": state.get("best_pv"),
                       "stagnation": state.get("stagnation", 0), "anneal_step": state.get("anneal_step"),
                       "anneal_from": state.get("anneal_from"), "stopped": state.get("stopped", False),
                       "current_loss": loss, "is_best": is_best,
-                      "vertex_method": method, "params": vars(self.params)}
+                      "vertex_method": "pure", "params": vars(self.params)}
         for key in ("optimizer", "scheduler"):
             if key in state:
                 checkpoint[key + "_state_dict"] = state[key].state_dict()
         torch.save(checkpoint, os.path.join(self.params.checkpoint_dir, filename))
 
-    def load_checkpoint(self, checkpoint_path, inference=False, method=None):
-        """The trained head's weights (_trained_head(method)) from a _save_checkpoint file (strict: its settings and
-        vertex_method must match method, default this run's); without inference (training: train_state[method]) also
-        its optimizer and scheduler, the next epoch, the best loss and PV residual median and the early-stopping
-        count."""
-        method = method or self.vertex_method
+    def load_checkpoint(self, checkpoint_path, inference=False):
+        """PureVertexHead's weights from a _save_checkpoint file (strict: its settings must match); without inference
+        (training: train_state) also its optimizer and scheduler, the next epoch, the best loss and PV residual median
+        and the early-stopping count."""
         checkpoint, weights = self._load_checkpoint_state(checkpoint_path, "model_state_dict")
-        if checkpoint.get("vertex_method", "hybrid") != method:
-            raise ValueError(f"{checkpoint_path} is a vertex_method {checkpoint.get('vertex_method', 'hybrid')!r} "
-                             f"checkpoint; wanted {method!r}")
-        self._trained_head(method).load_state_dict(weights)
+        if checkpoint.get("vertex_method") != "pure":
+            raise ValueError(f"{checkpoint_path} is not a PureVertexHead checkpoint")
+        self.pure_vertex.head.load_state_dict(weights)
         if not inference:
-            state = self.train_state[method]
+            state = self.train_state
             for key in ("optimizer", "scheduler"):
                 if key + "_state_dict" in checkpoint:
                     state[key].load_state_dict(checkpoint[key + "_state_dict"])
@@ -460,7 +446,7 @@ class DownstreamTrainer():
                          anneal_step=checkpoint.get("anneal_step"), anneal_from=checkpoint.get("anneal_from"),
                          stopped=checkpoint.get("stopped", False))
         if self.log_to_screen:
-            print(f"Loaded {method} checkpoint from epoch {checkpoint.get('epoch', 'unknown')}")
+            print(f"Loaded the pure head's checkpoint from epoch {checkpoint.get('epoch', 'unknown')}")
 
     @staticmethod
     def _load_checkpoint_state(path, key):
@@ -480,23 +466,14 @@ class DownstreamTrainer():
             self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
 
     # ------------------------------------------------------------------------------------------
-    # Training: PureVertexHead (vertex_method pure) and HybridVertexHead's learnable parts (hybrid), together or
-    # alone, with the backbone and track head frozen; same names and signatures as the other trainers.
+    # Training: PureVertexHead, with the backbone frozen; same names and signatures as the other trainers.
+    # (HybridVertexHead's TrackScorer: train_track_scorer.py.)
     # ------------------------------------------------------------------------------------------
 
     # the terms of the training loss and their weights (params: pure_vertex_<term>_weight)
     PURE_LOSS_WEIGHTS = {"loss_matched_ce": 0.5, "loss_unmatched_ce": 0.1, "loss_dice": 1.0, "loss_focal": 30.0,
                             "loss_position": 1.0, "loss_position_l1": 1.0, "loss_vote": 1.0}
     PURE_POSITION_BETA = 0.5    # compute_vertex_set_loss's position_beta; setting pure_vertex_position_beta
-    # lowest validation PV rate at which an epoch can be the best-PV checkpoint; settings <prefix>min_pv_rate
-    MIN_PV_RATE = {"pure": 0.9, "hybrid": 0.85}
-    # what a method's early stopping and <name>_checkpoint.pth select on (setting <prefix>select_on): 'loss' (the
-    # validation loss) or 'pv' (the validation PV median at a PV rate of at least min_pv_rate). hybrid: 'pv', as its
-    # training loss cannot see missed PVs while its validation loss is dominated by their penalty.
-    SELECT_ON = {"pure": "loss", "hybrid": "pv"}
-    # cm: hybrid's validation loss of an event with a true PV and no fitted one (the per-coordinate L1 of a
-    # no-information guess); setting vertex_train_missed_pv_penalty_cm
-    HYBRID_MISSED_PV_PENALTY_CM = 1.8
 
     def setup_pure_vertexing(self, saved=None):
         """
@@ -563,17 +540,14 @@ class DownstreamTrainer():
                                            num_workers=self.params.num_data_workers,
                                            collate_fn=CachedVertexCollator())
 
-    def _batch_losses(self, batch, methods, aux=True, cached=False):
+    def _batch_losses(self, batch, aux=True, cached=False):
         """
         One loader batch (grouped, label, knearest, reg; with cached a _cached_loader batch: its features instead
-        of the backbone's) through the frozen backbone, once, and each of methods' heads.
+        of the backbone's) through the frozen backbone and PureVertexing.
 
-        Returns {method: (loss, terms, residual, n_true)}: the loss, its terms as floats, the PV residual (cm) of
-        the events with a reconstructed and a truth PV, and the number of events with a truth PV.
-            pure: PURE_LOSS_WEIGHTS over compute_vertex_set_loss's terms (with aux the same on each of the
-                head's aux outputs added; terms: the final output's); the truth PV: a primary vertex (no fallback).
-            hybrid: the frozen track head, then HybridVertexHead; vertex_reg_loss (L1, cm) of the PV over those events
-                (terms: loss_l1); without one the loss carries no gradient.
+        Returns (loss, terms, residual): the loss, PURE_LOSS_WEIGHTS over compute_vertex_set_loss's terms (with aux the
+        same on each of the head's aux outputs added), the final output's terms as floats, and the PV residual (cm) of the
+        events with a reconstructed PV and a true primary vertex (no fallback).
         """
         if len(batch) != 4:
             raise RuntimeError("loader must yield (grouped, label, knearest, reg): the test set with "
@@ -586,102 +560,67 @@ class DownstreamTrainer():
         with torch.no_grad():
             pre_embed = None if cached else self.model(grouped, return_z=True)[1]
             truth = self._truth_labels(reg, label, mask)
-        results, n_true = {}, int(truth["vertex_valid"].sum())
-        if "pure" in methods:
-            outputs, raw = self.pure_vertex(grouped, third.float() if cached else self._pure_features(pre_embed),
-                                               mask)
-            targets = [{"labels": torch.ones(n, dtype=torch.long, device=self.device),
-                        "masks": (hit_vertex == torch.arange(n, device=self.device).unsqueeze(-1)).float(),
-                        "positions": vertices[:n].float()}
-                       for n, hit_vertex, vertices in zip(truth["n_primary_vertices"].tolist(), truth["hit_vertex"],
-                                                          truth["primary_vertices"], strict=True)]
-            loss, terms = 0.0, None
-            for out in [raw] + (raw["aux_list"] if aux else []):
-                losses = compute_vertex_set_loss(
-                    {"pred_probs": out["vertex_class_probs"], "pred_masks": out["vertex_mask_probs"].permute(0, 2, 1),
-                     "pred_positions": out["vertex_position"], "pred_log_variance": out["vertex_log_variance"],
-                     # the votes (position_mode 'vote'): in the final output only
-                     **({"vote_positions": out["vote_position"], "vote_log_variance": out["vote_log_variance"]}
-                        if "vote_position" in out else {})},
-                    targets, mask, self.matcher, position_beta=self.position_beta)
-                loss = loss + sum(weight * losses[term] for term, weight in self.loss_weights.items())
-                terms = terms or {term: losses[term].item() for term in self.loss_weights}
-            # scored on the events with a primary vertex (the head's targets; no fallback PV)
-            has_pv = truth["n_primary_vertices"] > 0
-            ok = outputs["fit_is_valid"] & has_pv
-            results["pure"] = (loss, terms,
-                                  (outputs["vertex_estimate"] - truth["vertex_target"])[ok].norm(dim=-1).detach().cpu(),
-                                  int(has_pv.sum()))
-        if "hybrid" in methods:
-            with torch.no_grad():
-                out = self.down_model(grouped, self._layer_features(pre_embed), pretrain=True, padding_mask=mask)
-            vertex, valid, _ = self._vertex_head_chunk([{"mask": mask, "grouped": grouped,
-                                                         "class_probs": out["class_probs"],
-                                                         "mask_probs": out["mask_probs"]}])[0][0]
-            ok, target = valid & truth["vertex_valid"].cpu(), truth["vertex_target"].cpu().to(vertex.dtype)
-            loss = vertex_reg_loss(vertex, target, ok)["loss"]
-            results["hybrid"] = (loss, {"loss_l1": loss.item()}, (vertex - target)[ok].norm(dim=-1).detach(), n_true)
-        return results
+        outputs, raw = self.pure_vertex(grouped, third.float() if cached else self._pure_features(pre_embed), mask)
+        targets = [{"labels": torch.ones(n, dtype=torch.long, device=self.device),
+                    "masks": (hit_vertex == torch.arange(n, device=self.device).unsqueeze(-1)).float(),
+                    "positions": vertices[:n].float()}
+                   for n, hit_vertex, vertices in zip(truth["n_primary_vertices"].tolist(), truth["hit_vertex"],
+                                                      truth["primary_vertices"], strict=True)]
+        loss, terms = 0.0, None
+        for out in [raw] + (raw["aux_list"] if aux else []):
+            losses = compute_vertex_set_loss(
+                {"pred_probs": out["vertex_class_probs"], "pred_masks": out["vertex_mask_probs"].permute(0, 2, 1),
+                 "pred_positions": out["vertex_position"], "pred_log_variance": out["vertex_log_variance"],
+                 # the votes (position_mode 'vote'): in the final output only
+                 **({"vote_positions": out["vote_position"], "vote_log_variance": out["vote_log_variance"]}
+                    if "vote_position" in out else {})},
+                targets, mask, self.matcher, position_beta=self.position_beta)
+            loss = loss + sum(weight * losses[term] for term, weight in self.loss_weights.items())
+            terms = terms or {term: losses[term].item() for term in self.loss_weights}
+        # scored on the events with a primary vertex (the head's targets; no fallback PV)
+        ok = outputs["fit_is_valid"] & (truth["n_primary_vertices"] > 0)
+        return loss, terms, (outputs["vertex_estimate"] - truth["vertex_target"])[ok].norm(dim=-1).detach().cpu()
 
     def train(self, pretrain=True, train_from_checkpoint=False, checkpoint_path=None):
         """
-        Train each of vertex_methods' heads in one run on the frozen backbone's features (computed once per batch),
-        in fp32, each with its own optimizer, schedule, log and checkpoints.
-            pure: PureVertexHead; settings pure_vertex_<name> (the head's arguments, <term>_weight for
-                PURE_LOSS_WEIGHTS, position_beta, cost_position_weight).
-            hybrid: HybridVertexHead's learnable parts (built with learn_weights: the track weight network, the soft pT and
-                beam-line gates, the Kalman fallback's covariance scale) after the frozen track head
-                (params.track_checkpoint); settings vertex_train_<name>. Its other settings as in the eval
-                (setup_vertexing).
-        Per method: AdamW (<prefix>max_lr, default max_lr; weight decay 1e-4), gradient norm clipped to 1 (a step
+        Train PureVertexHead on the frozen backbone's features, in fp32. Settings: params pure_vertex_<name>, the
+        head's arguments, <term>_weight for PURE_LOSS_WEIGHTS, position_beta, cost_position_weight and those below.
+
+        AdamW (max_lr, default the params' max_lr; weight decay 1e-4), gradient norm clipped to 1 (a step
         with a non-finite gradient is skipped and counted), cosine schedule with warmup stepped per epoch
-        (first_cycle_steps, default max_epochs; <prefix>min_lr, default min_lr; warmup_steps). Each epoch: the
-        training set, then the validation set (its first pure_vertex_val_events events, default all; the
-        training set with pure_vertex_val_on_train).
+        (params first_cycle_steps, default max_epochs; min_lr, default the params' min_lr; params warmup_steps). Each
+        epoch: the training set, then the validation set (its first val_events events, default all; the training set with
+        val_on_train).
 
-        With params.feature_cache / feature_cache_val (the track finder's caches, _cached_loader; pure only)
-        the training / validation features are read instead of computed.
+        With params.feature_cache / feature_cache_val (the track finder's caches, _cached_loader) the training /
+        validation features are read instead of computed.
 
-        Writes to params.checkpoint_dir, per method (<name>: log_file_name with {method} filled in, without its
-        extension): the log (per epoch the losses, the PV residual medians, the validation loss terms),
-        <name>_checkpoint.pth at the best of the selection metric (<prefix>select_on, default SELECT_ON: pure the
-        validation loss, hybrid the PV median), <name>_best_pv_checkpoint.pth at the best validation PV
-        residual median among the epochs with a validation PV rate of at least <prefix>min_pv_rate (default
-        MIN_PV_RATE) and <name>_last_checkpoint.pth after every epoch. After <prefix>patience epochs (default 15)
-        without a better selection metric (by <prefix>min_delta, default 1e-4), counted once past
-        <prefix>early_stop_warmup epochs (default 60), a method's learning rate is annealed from where the cosine
-        left it to its min_lr over <prefix>anneal_epochs epochs (default 20; 0: stop at once), and the method stops
-        after them (_end_of_epoch); the others go on. Hybrid's logged training loss is, as its validation loss, per
-        event with a true PV, with the missed-PV penalty; its gradient is the mean L1 over the fitted events.
+        Writes to params.checkpoint_dir (<name>: log_file_name without its extension): the log (per epoch the losses, the
+        PV residual medians, the validation loss terms), <name>_checkpoint.pth at the best of the selection metric
+        (select_on: 'loss', the validation loss, default, or 'pv', the validation PV median),
+        <name>_best_pv_checkpoint.pth at the best validation PV residual median among the epochs with a validation PV
+        rate of at least min_pv_rate (default 0.9) and <name>_last_checkpoint.pth after every epoch. After patience
+        epochs (default 15) without a better selection metric (by min_delta, default 1e-4), counted once past
+        early_stop_warmup epochs (default 60), the learning rate is annealed from where the cosine left it to min_lr over
+        anneal_epochs epochs (default 20; 0: stop at once), and training stops after them (_end_of_epoch).
 
         Args:
             pretrain: backbone features (must be True).
-            train_from_checkpoint, checkpoint_path: resume each method (weights, optimizer, schedule, epoch, bests;
-                its log is appended to) from checkpoint_path (one method only), default its <name>_last_checkpoint.pth.
+            train_from_checkpoint, checkpoint_path: resume (weights, optimizer, schedule, epoch, bests; the log is
+                appended to) from checkpoint_path, default <name>_last_checkpoint.pth.
         """
-        methods = self.vertex_methods
         if self.world_size > 1:
             raise RuntimeError("the vertex training runs in one process: run it with python, not torchrun")
         if not pretrain:
             raise NotImplementedError("the vertex training needs the backbone features (pretrain=True)")
-        cache, cache_val = (getattr(self.params, key, None) for key in ("feature_cache", "feature_cache_val"))
-        if "hybrid" in methods and (cache or cache_val):
-            raise ValueError("vertex_method hybrid trains on the live backbone (its track head takes the backbone's "
-                             "features): no feature cache")
-        names = {m: self.params.log_file_name.format(method=m) for m in methods}
-        stems = {m: name.split('.')[0] for m, name in names.items()}
-        if len(set(stems.values())) < len(methods):
-            raise ValueError("log_file_name needs a {method} placeholder to train several methods")
-        if checkpoint_path and len(methods) > 1:
-            raise ValueError("a resume checkpoint path is one method's: none resumes each from its last checkpoint")
-        resume = {m: checkpoint_path or os.path.join(self.params.checkpoint_dir, stems[m] + "_last_checkpoint.pth")
-                  for m in methods} if train_from_checkpoint else {}
-        prefix = {"pure": "pure_vertex_", "hybrid": "vertex_train_"}
-        get = lambda m, name, default: (lambda v: default if v is None else v)(  # noqa: E731
-            getattr(self.params, prefix[m] + name, None))
+        stem = self.params.log_file_name.split('.')[0]
+        resume = checkpoint_path or os.path.join(self.params.checkpoint_dir, stem + "_last_checkpoint.pth")
+        get = lambda name, default: (lambda v: default if v is None else v)(  # noqa: E731
+            getattr(self.params, "pure_vertex_" + name, None))
         torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False     # full fp32
         self.train_data_loader.dataset.return_reg = True        # the training set yields reg too
         self.train_cached = self.val_cached = False
+        cache, cache_val = (getattr(self.params, key, None) for key in ("feature_cache", "feature_cache_val"))
         if cache:
             n_live = len(self.train_data_loader.dataset)
             self.train_cached, self.train_data_loader = True, self._cached_loader(
@@ -692,100 +631,79 @@ class DownstreamTrainer():
         if cache_val:
             self.val_cached, self.val_data_loader = True, self._cached_loader(
                 cache_val, self.val_data_loader.dataset, self.params.local_valid_batch_size, shuffle=False)
-        if getattr(self.params, "pure_vertex_val_on_train", False):
+        if get("val_on_train", False):
             self.val_cached, self.val_data_loader = self.train_cached, self.train_data_loader
 
-        heads, terms = {}, {}
-        if "pure" in methods:
-            # resuming: the checkpoint's head settings where this run sets none
-            self.setup_pure_vertexing(torch.load(resume["pure"], map_location="cpu", weights_only=False).get(
-                "params") if train_from_checkpoint else None)
-            heads["pure"] = self.pure_vertex.head
-            self.loss_weights = {term: get("pure", term + "_weight", weight)
-                                 for term, weight in self.PURE_LOSS_WEIGHTS.items()}
-            self.position_beta = get("pure", "position_beta", self.PURE_POSITION_BETA)
-            self.matcher = VertexHungarianMatcher(
-                cost_class=self.loss_weights["loss_matched_ce"], cost_dice=self.loss_weights["loss_dice"],
-                cost_focal=self.loss_weights["loss_focal"], cost_position=get("pure", "cost_position_weight", 1.0),
-                position_scale=heads["pure"].position_scale.tolist()).to(self.device)
-            terms["pure"] = list(self.loss_weights)
-        if "hybrid" in methods:
-            self.params["vertex_learn_weights"] = True
-            self.setup_vertexing(self.params.track_checkpoint)
-            heads["hybrid"], terms["hybrid"] = self.vertex_head, ["loss_l1"]
-        self.train_state = {}
-        for m, head in heads.items():
-            parameters = [p for p in head.parameters() if p.requires_grad]
-            print(f"Trainable parameters ({m}): {sum(p.numel() for p in parameters)}")
-            max_lr, min_lr = get(m, "max_lr", self.params.max_lr), get(m, "min_lr", self.params.min_lr)
-            optimizer = torch.optim.AdamW(parameters, lr=max_lr, weight_decay=0.0001)
-            self.train_state[m] = {
-                "parameters": parameters, "optimizer": optimizer, "scheduler": CosineAnnealingWarmupRestarts(
-                    optimizer, max_lr=max_lr, min_lr=min_lr, warmup_steps=self.params.warmup_steps,
-                    first_cycle_steps=int(getattr(self.params, "first_cycle_steps", None) or self.params.max_epochs)),
-                "epoch": 0, "best_loss": float("inf"), "best_pv": float("inf"), "stagnation": 0,
-                "anneal_step": None, "anneal_from": None, "stopped": False,
-                "settings": {"select_on": get(m, "select_on", self.SELECT_ON[m]), "patience": get(m, "patience", 15),
-                             "min_delta": get(m, "min_delta", 1e-4),
-                             "early_stop_warmup": get(m, "early_stop_warmup", 60),
-                             "anneal_epochs": get(m, "anneal_epochs", 20), "min_lr": min_lr,
-                             "min_pv_rate": get(m, "min_pv_rate", self.MIN_PV_RATE[m])}}
-            if self.train_state[m]["settings"]["select_on"] not in ("loss", "pv"):
-                raise ValueError(f"{prefix[m]}select_on must be 'loss' or 'pv'")
-            if train_from_checkpoint:
-                self.load_checkpoint(resume[m], inference=False, method=m)
+        # resuming: the checkpoint's head settings where this run sets none
+        self.setup_pure_vertexing(torch.load(resume, map_location="cpu", weights_only=False).get(
+            "params") if train_from_checkpoint else None)
+        self.loss_weights = {term: get(term + "_weight", weight) for term, weight in self.PURE_LOSS_WEIGHTS.items()}
+        self.position_beta = get("position_beta", self.PURE_POSITION_BETA)
+        self.matcher = VertexHungarianMatcher(
+            cost_class=self.loss_weights["loss_matched_ce"], cost_dice=self.loss_weights["loss_dice"],
+            cost_focal=self.loss_weights["loss_focal"], cost_position=get("cost_position_weight", 1.0),
+            position_scale=self.pure_vertex.head.position_scale.tolist()).to(self.device)
+        parameters = [p for p in self.pure_vertex.head.parameters() if p.requires_grad]
+        print(f"Trainable parameters: {sum(p.numel() for p in parameters)}")
+        max_lr, min_lr = get("max_lr", self.params.max_lr), get("min_lr", self.params.min_lr)
+        optimizer = torch.optim.AdamW(parameters, lr=max_lr, weight_decay=0.0001)
+        settings = {"min_lr": min_lr, **{name: get(name, default) for name, default in (
+            ("select_on", "loss"), ("patience", 15), ("min_delta", 1e-4), ("early_stop_warmup", 60), ("anneal_epochs", 20),
+            ("min_pv_rate", 0.9))}}
+        if settings["select_on"] not in ("loss", "pv"):
+            raise ValueError("pure_vertex_select_on must be 'loss' or 'pv'")
+        self.train_state = state = {
+            "parameters": parameters, "optimizer": optimizer, "scheduler": CosineAnnealingWarmupRestarts(
+                optimizer, max_lr=max_lr, min_lr=min_lr, warmup_steps=self.params.warmup_steps,
+                first_cycle_steps=int(getattr(self.params, "first_cycle_steps", None) or self.params.max_epochs)),
+            "epoch": 0, "best_loss": float("inf"), "best_pv": float("inf"), "stagnation": 0,
+            "anneal_step": None, "anneal_from": None, "stopped": False, "settings": settings}
+        if train_from_checkpoint:
+            self.load_checkpoint(resume, inference=False)
 
         os.makedirs(self.params.checkpoint_dir, exist_ok=True)
-        log_paths = {m: os.path.join(self.params.checkpoint_dir, names[m]) for m in methods}
+        log_path = os.path.join(self.params.checkpoint_dir, self.params.log_file_name)
         if not train_from_checkpoint:
-            for m in methods:
-                with open(log_paths[m], "w") as f:
-                    f.write("\t".join(["Epoch", "Train_Loss", "Val_Loss", "Train_PV_median_cm", "Val_PV_median_cm",
-                                       "Val_PV_rate"] + terms[m] + ["Skipped_steps", "Time"]) + "\n")
-        running = [m for m in methods if not self.train_state[m]["stopped"]]
-        for epoch in range(min((self.train_state[m]["epoch"] for m in running), default=0), self.params.max_epochs):
-            # a method resumed from a later epoch waits for it; a stopped one is done
-            self.active_methods = [m for m in methods if not self.train_state[m]["stopped"]
-                                   and epoch >= self.train_state[m]["epoch"]]
-            if not self.active_methods:
+            with open(log_path, "w") as f:
+                f.write("\t".join(["Epoch", "Train_Loss", "Val_Loss", "Train_PV_median_cm", "Val_PV_median_cm",
+                                   "Val_PV_rate", *self.loss_weights, "Skipped_steps", "Time"]) + "\n")
+        for epoch in range(state["epoch"], self.params.max_epochs):
+            if state["stopped"]:
                 break
             self.epoch, start = epoch, time.time()
-            self.down_results = {m: {"train": [], "train_residual": [], "val": [], "val_residual": [], "val_events": 0,
-                                     "val_true": 0, "train_true": 0, "steps": 0, "skipped": 0, **{term: [] for term in terms[m]}}
-                                 for m in self.active_methods}
+            self.down_results = results = {"train": [], "train_residual": [], "val": [], "val_residual": [], "val_events": 0,
+                                           "steps": 0, "skipped": 0, **{term: [] for term in self.loss_weights}}
             self.downstream_end_to_end_one_epoch(pretrain=pretrain)
-            val_losses = self.validate_end_to_end_one_epoch(pretrain=pretrain)
-            for m in self.active_methods:
-                results, state, val_loss = self.down_results[m], self.train_state[m], val_losses[m]
-                median = lambda key: (lambda r: r.median().item() if len(r) else float("nan"))(  # noqa: E731
-                    torch.cat(results[key]))  # noqa: B023 (called within this iteration)
-                row = [self._epoch_loss(m, results, "train"), val_loss, median("train_residual"), median("val_residual"),
-                       sum(map(len, results["val_residual"])) / max(results["val_events"], 1)
-                       ] + [self._mean(results[term]) for term in terms[m]] + [time.time() - start]
-                with open(log_paths[m], "a") as f:
-                    f.write("\t".join([str(epoch)] + [f"{v:.8f}" for v in row[:-1]]
-                                      + [str(results["skipped"]), f"{row[-1]:.8f}"]) + "\n")
-                if self.log_to_screen:
-                    print(f"[{m}] Epoch {epoch}/{self.params.max_epochs - 1} | Time: {row[-1]:.2f}s"
-                          + (f" | steps skipped (non-finite gradient): {results['skipped']}" if results["skipped"] else "")
-                          + f"\n  Train Loss: {row[0]:.6f} | Val Loss: {row[1]:.6f}\n"
-                          f"  PV residual median (cm): train {row[2]:.4f} | val {row[3]:.4f} (PV found: {row[4]:.3f})\n  "
-                          + " | ".join(f"{term}: {v:.6f}" for term, v in zip(terms[m], row[5:-1], strict=True)) + "\n" + "-" * 80)
-                # bests, early-stopping count and schedule first: every checkpoint then holds the next epoch's state
-                new_loss, new_pv, selected, stop = self._end_of_epoch(state, epoch, val_loss, row[3], row[4])
-                if new_pv:
-                    self._save_checkpoint(stems[m] + "_best_pv_checkpoint.pth", epoch, True, val_loss, m)
-                if selected:
-                    self._save_checkpoint(stems[m] + "_checkpoint.pth", epoch, True, val_loss, m)
-                self._save_checkpoint(stems[m] + "_last_checkpoint.pth", epoch, False, val_loss, m)   # to resume from
-                if stop:
-                    best = (f"validation PV median {state['best_pv']:.4f} cm" if state["settings"]["select_on"] == "pv"
-                            else f"validation loss {state['best_loss']:.4f}")
-                    print(f"[{m}] Stopping at epoch {epoch} (annealed to min_lr): best {best}")
-                elif state["anneal_step"] == 1:
-                    print(f"[{m}] No better {state['settings']['select_on']} for {state['settings']['patience']} "
-                          f"epochs: annealing the learning rate to {state['settings']['min_lr']:g} over "
-                          f"{state['settings']['anneal_epochs']} epochs")
+            val_loss = self.validate_end_to_end_one_epoch(pretrain=pretrain)
+            train_pv, val_pv = (r.median().item() if len(r := torch.cat(results[key])) else float("nan")
+                                for key in ("train_residual", "val_residual"))
+            row = [self._mean(results["train"]), val_loss, train_pv, val_pv,
+                   sum(map(len, results["val_residual"])) / max(results["val_events"], 1),
+                   *(self._mean(results[term]) for term in self.loss_weights), time.time() - start]
+            with open(log_path, "a") as f:
+                f.write("\t".join([str(epoch)] + [f"{v:.8f}" for v in row[:-1]]
+                                  + [str(results["skipped"]), f"{row[-1]:.8f}"]) + "\n")
+            if self.log_to_screen:
+                print(f"Epoch {epoch}/{self.params.max_epochs - 1} | Time: {row[-1]:.2f}s"
+                      + (f" | steps skipped (non-finite gradient): {results['skipped']}" if results["skipped"] else "")
+                      + f"\n  Train Loss: {row[0]:.6f} | Val Loss: {row[1]:.6f}\n"
+                      f"  PV residual median (cm): train {row[2]:.4f} | val {row[3]:.4f} (PV found: {row[4]:.3f})\n  "
+                      + " | ".join(f"{term}: {v:.6f}" for term, v in zip(self.loss_weights, row[5:-1], strict=True))
+                      + "\n" + "-" * 80)
+            # bests, early-stopping count and schedule first: every checkpoint then holds the next epoch's state
+            new_loss, new_pv, selected, stop = self._end_of_epoch(state, epoch, val_loss, row[3], row[4])
+            if new_pv:
+                self._save_checkpoint(stem + "_best_pv_checkpoint.pth", epoch, True, val_loss)
+            if selected:
+                self._save_checkpoint(stem + "_checkpoint.pth", epoch, True, val_loss)
+            self._save_checkpoint(stem + "_last_checkpoint.pth", epoch, False, val_loss)   # to resume from
+            if stop:
+                best = (f"validation PV median {state['best_pv']:.4f} cm" if settings["select_on"] == "pv"
+                        else f"validation loss {state['best_loss']:.4f}")
+                print(f"Stopping at epoch {epoch} (annealed to min_lr): best {best}")
+            elif state["anneal_step"] == 1:
+                print(f"No better {settings['select_on']} for {settings['patience']} epochs: annealing the learning rate to "
+                      f"{settings['min_lr']:g} over {settings['anneal_epochs']} epochs")
 
     @staticmethod
     def _anneal_lr(state):
@@ -798,13 +716,12 @@ class DownstreamTrainer():
 
     def _end_of_epoch(self, state, epoch, val_loss, val_pv_median, val_pv_rate):
         """
-        A method's bests, early-stopping count and learning rate after an epoch (train_state[m] state, its
-        settings); returns (new best loss, new best PV median, new best of the selection metric, stop).
+        The bests, early-stopping count and learning rate after an epoch (train_state, its settings); returns (new best loss, new best PV median, new best of the selection metric, stop).
 
         The selection metric (setting select_on): 'loss', the validation loss, or 'pv', the validation PV median
         among the epochs with a PV rate of at least min_pv_rate. After patience epochs without a better one (counted
-        from early_stop_warmup) the method does not stop at once: the learning rate goes from where the cosine
-        schedule left it down to min_lr over anneal_epochs epochs (_anneal_lr), and the method stops after the
+        from early_stop_warmup) training does not stop at once: the learning rate goes from where the cosine
+        schedule left it down to min_lr over anneal_epochs epochs (_anneal_lr), and training stops after the
         last of them (at once with anneal_epochs 0). Sets state["stopped"].
         """
         settings = state["settings"]
@@ -840,86 +757,44 @@ class DownstreamTrainer():
         return new_loss, new_pv, selected, stop
 
     def downstream_end_to_end_one_epoch(self, pretrain=False):
-        """One epoch over the training set: each of active_methods' heads optimised, the backbone (and track head)
-        frozen. Raises if a head never got a gradient."""
+        """One epoch over the training set: PureVertexHead optimised, the backbone frozen. Raises if it never got a
+        gradient."""
         self.model.eval()
-        if "pure" in self.active_methods:
-            self.pure_vertex.train()
-        penalty = self._missed_pv_penalty()
+        self.pure_vertex.train()
+        state, results = self.train_state, self.down_results
         for batch in tqdm(self.train_data_loader, disable=not self.log_to_screen):
-            for m, (loss, _, residual, n_true) in self._batch_losses(batch, self.active_methods,
-                                                                  cached=self.train_cached).items():
-                state, results = self.train_state[m], self.down_results[m]
-                if loss.requires_grad:
-                    state["optimizer"].zero_grad(set_to_none=True)
-                    loss.backward()
-                    if all(torch.isfinite(p.grad).all() for p in state["parameters"] if p.grad is not None):
-                        torch.nn.utils.clip_grad_norm_(state["parameters"], max_norm=1.0)
-                        state["optimizer"].step()
-                        results["steps"] += 1
-                    else:
-                        results["skipped"] += 1
-                if m == "hybrid":
-                    # logged as validation's: the sum over the events with a true PV (the penalty for a missed one);
-                    # the gradient is still the mean L1 over the fitted ones
-                    results["train"].append(loss.item() * len(residual) + penalty * (n_true - len(residual)))
-                    results["train_true"] += n_true
-                elif self._has_loss(m, residual):
-                    results["train"].append(loss.item())
-                results["train_residual"].append(residual)
-        for m in self.active_methods:
-            if not self.down_results[m]["steps"]:
-                raise RuntimeError(f"{m} vertex head: no usable gradient reached its trainable parameters this epoch "
-                                   f"({self.down_results[m]['skipped']} steps with a non-finite gradient)")
+            loss, _, residual = self._batch_losses(batch, cached=self.train_cached)
+            if loss.requires_grad:
+                state["optimizer"].zero_grad(set_to_none=True)
+                loss.backward()
+                if all(torch.isfinite(p.grad).all() for p in state["parameters"] if p.grad is not None):
+                    torch.nn.utils.clip_grad_norm_(state["parameters"], max_norm=1.0)
+                    state["optimizer"].step()
+                    results["steps"] += 1
+                else:
+                    results["skipped"] += 1
+            results["train"].append(loss.item())
+            results["train_residual"].append(residual)
+        if not results["steps"]:
+            raise RuntimeError("no usable gradient reached the trainable parameters this epoch "
+                               f"({results['skipped']} steps with a non-finite gradient)")
 
     @torch.no_grad()
     def validate_end_to_end_one_epoch(self, pretrain=False):
-        """The validation set (its first pure_vertex_val_events events, default all); returns each of
-        active_methods' mean loss (of the final output: no aux terms). hybrid: the mean over the events with a true
-        PV of the event's L1, vertex_train_missed_pv_penalty_cm (default HYBRID_MISSED_PV_PENALTY_CM) for an event
-        without a fitted PV; its loss_l1 term stays the mean over the batches with a fitted and a true PV."""
+        """The validation set (its first pure_vertex_val_events events, default all); returns the mean loss (of the final
+        output: no aux terms)."""
         self.model.eval()
-        if "pure" in self.active_methods:
-            self.pure_vertex.eval()
-        max_events, n_events = getattr(self.params, "pure_vertex_val_events", None), 0
-        penalty = self._missed_pv_penalty()
+        self.pure_vertex.eval()
+        max_events, results = getattr(self.params, "pure_vertex_val_events", None), self.down_results
         for batch in tqdm(self.val_data_loader, disable=not self.log_to_screen):
-            for m, (loss, terms, residual, n_true) in self._batch_losses(batch, self.active_methods, aux=False,
-                                                                         cached=self.val_cached).items():
-                results = self.down_results[m]
-                results["val_residual"].append(residual)
-                results["val_events"] += batch[0].size(0)
-                results["val_true"] += n_true
-                # hybrid: the batch's sum over its events with a true PV (the loss is the mean over the fitted ones)
-                results["val"].append(loss.item() * len(residual) + penalty * (n_true - len(residual))
-                                      if m == "hybrid" else loss.item())
-                if self._has_loss(m, residual):
-                    for term, value in terms.items():
-                        results[term].append(value)
-            n_events += batch[0].size(0)
-            if max_events and n_events >= max_events:
+            loss, terms, residual = self._batch_losses(batch, aux=False, cached=self.val_cached)
+            results["val_residual"].append(residual)
+            results["val_events"] += batch[0].size(0)
+            for term, value in {"val": loss.item(), **terms}.items():
+                results[term].append(value)
+            if max_events and results["val_events"] >= max_events:
                 break
-        return {m: self._epoch_loss(m, self.down_results[m], "val") for m in self.active_methods}
-
-    def _missed_pv_penalty(self):
-        """cm: hybrid's loss of an event with a true PV and no fitted one (vertex_train_missed_pv_penalty_cm,
-        default HYBRID_MISSED_PV_PENALTY_CM)."""
-        penalty = getattr(self.params, "vertex_train_missed_pv_penalty_cm", None)
-        return self.HYBRID_MISSED_PV_PENALTY_CM if penalty is None else penalty
-
-    def _epoch_loss(self, method, results, split):
-        """A split's ('train' or 'val') epoch loss: hybrid's sum over its events with a true PV / their number,
-        the others' mean over the batches."""
-        if method != "hybrid":
-            return self._mean(results[split])
-        n_true = results[split + "_true"]
-        return sum(results[split]) / n_true if n_true else float("nan")
-
-    @staticmethod
-    def _has_loss(method, residual):
-        """Whether a batch's loss counts in the epoch means: hybrid's is a constant 0 when no event of the batch has
-        both a fitted and a true PV."""
-        return method != "hybrid" or len(residual) > 0
+        return self._mean(results["val"])
 
     @staticmethod
     def _mean(values):
@@ -933,8 +808,7 @@ class DownstreamTrainer():
     def setup_vertexing(self, track_ckpt):
         """
         Load the track head and build HybridVertexHead (after launch()). From params: vertex_detector (detector file),
-        vertex_device, and any HybridVertexHead argument as vertex_<argument> (e.g. vertex_Bz, vertex_learn_weights), each
-        only where set.
+        vertex_device, and any HybridVertexHead argument as vertex_<argument> (e.g. vertex_Bz), each only where set.
         """
         n_feat = 1 if getattr(self, "cache_combined", False) else self.params.num_layers_backbone
         self.down_model = MambaAttentionHead(
@@ -1016,8 +890,8 @@ class DownstreamTrainer():
             alter, sizes: the hits altered before the backbone (variation.alteration: its kind and settings), the truth
                 moved with the beam; alter_seed: its random numbers' (they also depend on batch_size).
         """
-        if self.vertex_methods != ["hybrid"] or self.vertex_head.scorer is not None or self.vertex_head.tracks.learn_weights:
-            raise ValueError("the export is of the untrained hybrid's tracks: vertex_method hybrid, no scorer, no learn_weights")
+        if self.vertex_methods != ["hybrid"] or self.vertex_head.scorer is not None:
+            raise ValueError("the export is of the untrained hybrid's tracks: vertex_method hybrid, no scorer")
         hits = alteration(alter, self.vertex_head.tracks.detector, **sizes)
         dataset, loader = self._export_loader(split, first, events, batch_size)
         root = self.params.data_root if split == "train" else self.params.data_root_test
@@ -1066,7 +940,7 @@ class DownstreamTrainer():
         return saved
 
     def inference(self, checkpoint_path, max_events=None, pretrain=True, save_csv=False, csv_output_path=None,
-                  pure_checkpoint_path=None, vertex_checkpoint_path=None, track_scorer_path=None, save_events=False):
+                  pure_checkpoint_path=None, track_scorer_path=None, save_events=False):
         """
         Sets up each of vertex_methods (hybrid: setup_vertexing; pure: PureVertexing with the checkpoint's
         settings and weights), then run_vertexing over at most max_events (None: all). Per method: the metrics
@@ -1078,8 +952,7 @@ class DownstreamTrainer():
 
         Args:
             checkpoint_path: track-head checkpoint (hybrid); pure_checkpoint_path: PureVertexHead checkpoint
-            (pure); vertex_checkpoint_path: trained HybridVertexHead checkpoint (hybrid, then built with learn_weights;
-            None: the untrained hybrid); track_scorer_path: a trained TrackScorer for the hybrid (instead; ValueError
+            (pure); track_scorer_path: a trained TrackScorer for the hybrid (None: the untrained hybrid; ValueError
             when it was trained on tracks made otherwise); pretrain: backbone features (True) or raw points; save_csv,
             csv_output_path: the CSVs; save_events: hybrid's scores per event (scores.event_record) printed and written
             beside the metrics JSON as <name>_events.npz.
@@ -1091,21 +964,17 @@ class DownstreamTrainer():
             raise RuntimeError("the vertex eval runs in one process (its metrics are not gathered across ranks): "
                                "run it with python, not torchrun")
         if "hybrid" in self.vertex_methods:
-            if vertex_checkpoint_path:
-                self.params["vertex_learn_weights"] = True
             saved = self._load_track_scorer(track_scorer_path) if track_scorer_path else None
             self.setup_vertexing(checkpoint_path)
             if saved:
                 check_fingerprint(saved["fingerprint"], self._track_fingerprint(checkpoint_path), ignore=DATA_SETTINGS)
                 self.vertex_head.scorer.load_state_dict(saved["state_dict"])
-            if vertex_checkpoint_path:
-                self.load_checkpoint(vertex_checkpoint_path, inference=True, method="hybrid")
         if "pure" in self.vertex_methods:
             saved = torch.load(pure_checkpoint_path, map_location="cpu", weights_only=False).get("params") or {}
             # a head trained on a layer-combined cache: its layer weights
             self.pure_combine_weights = saved.get("pure_vertex_combine_weights")
             self.setup_pure_vertexing(saved)
-            self.load_checkpoint(pure_checkpoint_path, inference=True, method="pure")
+            self.load_checkpoint(pure_checkpoint_path, inference=True)
             self.pure_vertex.eval()
         results = self.run_vertexing(pretrain=pretrain, max_events=max_events, save_csv=save_csv, save_events=save_events)
         if self.world_rank == 0:
@@ -1133,8 +1002,6 @@ class DownstreamTrainer():
                 if "hybrid" in results:
                     record.update(track_ckpt=os.path.abspath(checkpoint_path),
                                   track_fit_config=self.vertex_head.tracks.track_fit_config())
-                    if vertex_checkpoint_path:
-                        record.update(vertex_ckpt=os.path.abspath(vertex_checkpoint_path))
                     if track_scorer_path:
                         record.update(track_scorer=os.path.abspath(track_scorer_path))
                 if "pure" in results:

@@ -26,7 +26,7 @@ def main():
     parser.add_argument("--alter_seed", type=int, default=0, help="Seed of the alteration's random numbers")
     parser.set_defaults(no_output=True)         # no run folder: the export is the output
     args = parse_args(parser)
-    if args.vertex_method != ["hybrid"] or args.vertex_checkpoint or args.track_scorer or not args.usepretrain:
+    if args.vertex_method != ["hybrid"] or args.track_scorer or not args.usepretrain:
         parser.error("the export is of the untrained hybrid's tracks, from the backbone's features")
     trainer, checkpoint_path = launch(args)
     trainer.setup_vertexing(checkpoint_path)
