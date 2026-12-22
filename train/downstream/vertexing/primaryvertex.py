@@ -72,6 +72,8 @@ class PrimaryVertices(nn.Module):
         pv_fallback, fallback_preselection: events where the finder keeps no vertex (ACTS: none) are searched again
             with the tracks' preselection relaxed, step by step, to each (tracks_max_z_interval cm,
             tracks_max_significance) of fallback_preselection (keeping a vertex as ACTS does). Off with hard_cuts.
+        average_fallback: an event with input tracks and still no vertex gets the average of its tracks (beam_average),
+            also with a single one (average_vertices); off (ACTS): it has no vertex.
         beam_spot: each vertex's prior is the beam spot, centred on the beam line at z = beam_spot_z (cm), with widths
             beam_spot_sigma_xy and beam_spot_sigma_z (cm); off (ACTS): the density seed, with VertexFit's initial_variance.
     """
@@ -87,6 +89,7 @@ class PrimaryVertices(nn.Module):
         max_vertices: int = 10,
         pv_fallback: bool = True,
         fallback_preselection: tuple = ((0.3, 7.0), (1.0, 10.0)),
+        average_fallback: bool = False,
         beam_spot: bool = False,
         beam_spot_sigma_xy: float = 0.01,
         beam_spot_z: float = 0.0,
@@ -106,6 +109,7 @@ class PrimaryVertices(nn.Module):
         self.max_merge_vertex_significance = max_merge_vertex_significance
         self.max_vertices = max_vertices
         self.pv_fallback = pv_fallback
+        self.average_fallback = average_fallback
         self.beam_spot = beam_spot
         self.beam_spot_sigma_xy = beam_spot_sigma_xy
         self.beam_spot_z = beam_spot_z
@@ -168,6 +172,44 @@ class PrimaryVertices(nn.Module):
             kept = kept.index_put(found, again_kept[use])
             step = step.index_put(found, step.new_tensor(k + 1))
         return state, kept, step
+
+    @staticmethod
+    def beam_average(tracks):
+        """The mean z0 (B,) (cm) of the input tracks, weighted by weight x pv_score / z0 error^2, and its variance, larger
+        by their chi2 / (tracks - 1) where they disagree by more than their errors. NaN without tracks."""
+        z0, variance = tracks["perigee"][..., 1], tracks["covariance"][..., 1, 1]
+        # (never 0: scores alone do not leave an event without an average)
+        weight = tracks["weight"] * tracks["input"] * tracks.get("pv_score", torch.ones_like(z0)).clamp(min=1e-12)
+        share = weight / variance
+        share = share / share.sum(-1, keepdim=True)
+        z = (share * z0).sum(-1)
+        chi2 = (weight / weight.amax(-1, keepdim=True) * (z0 - z.unsqueeze(-1)) ** 2 / variance).sum(-1)
+        return z, (share ** 2 * variance).sum(-1) * (chi2 / (tracks["input"].sum(-1) - 1).clamp(min=1)).clamp(min=1)
+
+    def average_vertices(self, tracks, state, kept, step):
+        """
+        forward's result with beam_average, on the beam line, as the PV of the events that have tracks and no vertex, and
+        which events those are (B,). Its covariance: VertexFit's initial_variance in x and y (not measured) and the
+        average's in z; its tracks: all input ones; step: one more than the last search's.
+        """
+        rows = ((step < 0) & tracks["input"].any(dim=1)).nonzero().squeeze(1)
+        averaged = torch.zeros_like(step, dtype=torch.bool).index_fill(0, rows, True)
+        if not len(rows):
+            return state, kept, step, averaged
+        tracks = _events(tracks, rows)
+        z, variance = self.beam_average(tracks)
+        used = tracks["input"].to(z.dtype).unsqueeze(1)
+        position = torch.cat([tracks["beam"].expand(len(rows), 2), z.unsqueeze(-1)], -1).unsqueeze(1)
+        new = self.vertex_fit.new_vertices(position, used, tracks, score=(
+            tracks["pv_score"].unsqueeze(1) if "pv_score" in tracks else None))
+        new["weight"] = used
+        new["covariance"][..., 2, 2] = variance.unsqueeze(1)
+        new["compatibility"] = self.vertex_fit.compatibility(new, new["position"])
+        new["chi2"], new["ndf"] = (used * new["compatibility"]).sum(-1), 2 * used.sum(-1) - 3
+        slot = (rows, torch.zeros_like(rows))
+        return ({key: value.index_put(slot, new[key][:, 0]) for key, value in state.items()},
+                kept.index_put(slot, kept.new_tensor(True)),
+                step.masked_fill(averaged, len(self.fallback_preselection) + 2), averaged)
 
     def _links(self, seed, tracks, preselection):
         """Each track's membership (B, T) of a vertex seeded at seed (B, 3): |z0 - z_seed| and the impact significance

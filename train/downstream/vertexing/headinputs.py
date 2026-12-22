@@ -57,6 +57,7 @@ def batch_truth(inputs, records):
     """
     The truth (trackexport.pad_truth's) of the tracks of inputs, head_inputs's of records, which also hold label (B, N)
     each hit's particle, reg (B, N, 8) with its origin in columns 3-5 (cm) and truth, get_vertex_label's.
+    An SV's tracks: those with P(real) > 0.5.
     """
     events, row = [], 0
     for r in records:
@@ -64,6 +65,7 @@ def batch_truth(inputs, records):
             n, vertices = r["mask"].shape[1], r["truth"]["primary_vertices"][e]
             track, assigned = assign_hits(inputs["mask_probs"][row, :n], inputs["padding_mask"][row, :n])
             events.append(track_truth(track, assigned, r["label"][e], r["reg"][e, :, 3:6], r["truth"]["hit_vertex"][e],
-                                      vertices[torch.isfinite(vertices).all(dim=-1)], inputs["mask_probs"].shape[-1]))
+                                      vertices[torch.isfinite(vertices).all(dim=-1)], inputs["mask_probs"].shape[-1],
+                                      is_track=inputs["class_probs"][row, :, 1] > 0.5))
             row += 1
     return pad_truth(events)

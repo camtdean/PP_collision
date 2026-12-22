@@ -30,7 +30,7 @@ _EVENT_TRUTH = ("vertices", "sv_position")
 # ------------------------------------------------------------------------------------------------
 
 def track_truth(track, assigned, particle_id, origin, hit_vertex, vertices, n_tracks, sv_min_distance=0.1,
-                sv_tolerance=1e-4, majority=0.5):
+                sv_tolerance=1e-4, majority=0.5, is_track=None):
     """
     The truth of one event's tracks, each the particle that owns more than majority of its hits.
 
@@ -39,8 +39,9 @@ def track_truth(track, assigned, particle_id, origin, hit_vertex, vertices, n_tr
         particle_id: (N,) each hit's particle (0: no truth match); origin: (N, 3) cm where it was produced;
             hit_vertex: (N,) the rank of its primary vertex (-1: none).
         vertices: (V, 3) cm the true primary vertices, the PV first.
-        sv_min_distance: cm from the PV beyond which an origin shared by >= 2 tracks of no primary vertex is a true SV;
-            sv_tolerance: cm within which origins are the same.
+        sv_min_distance: cm from the PV beyond which an origin shared by the tracks of >= 2 particles of no primary vertex is
+            a true SV; sv_tolerance: cm within which origins are the same; is_track: (T,) the slots that can be an SV's
+            tracks (default: all).
 
     Returns:
         dict: track_pv (T,) the rank of the track's primary vertex (-1: from none, -2: no such particle), track_origin
@@ -60,10 +61,12 @@ def track_truth(track, assigned, particle_id, origin, hit_vertex, vertices, n_tr
     track_pv[known], track_origin[known] = hit_vertex[first[known]], origin[first[known]]
     track_sv, sv_position = torch.full_like(track_pv, -1), track_origin[:0]
     if len(vertices):
-        away = ((track_pv == -1) & ((track_origin - vertices[0]).norm(dim=-1) > sv_min_distance)).nonzero().squeeze(1)
+        away = (track_pv == -1) & ((track_origin - vertices[0]).norm(dim=-1) > sv_min_distance)
+        away = (away if is_track is None else away & is_track).nonzero().squeeze(1)
         if len(away):
             same = torch.cdist(track_origin[away].double(), track_origin[away].double()) < sv_tolerance
-            shared = same.sum(dim=1) >= 2
+            # (a particle found as two tracks is no SV)
+            shared = (same & (particle[away].unsqueeze(1) != particle[away])).any(dim=1)
             at, track_sv[away[shared]] = same.int().argmax(dim=1)[shared].unique(return_inverse=True)
             sv_position = track_origin[away[at]]
     return {"track_pv": track_pv, "track_origin": track_origin, "track_sv": track_sv, "sv_position": sv_position,

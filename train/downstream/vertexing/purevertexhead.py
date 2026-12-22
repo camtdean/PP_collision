@@ -178,6 +178,7 @@ _EMPTY = {
     "sv_track_mask": (("K", "T"), _B, False), "sv_track_weight": (("K", "T"), _F, 0.0),
     "sv_pair_dca": (("K",), _F, _NAN), "displaced_mask": (("T",), _B, False), "displaced_weight": (("T",), _F, 0.0),
     "vertex_estimate": ((3,), _F, _NAN), "fit_is_valid": ((), _B, False), "vertex_from_fallback": ((), _B, False),
+    "vertex_from_average": ((), _B, False),
     "vertex_fallback_step": ((), _I, -1), "vertex_covariance": ((3, 3), _F, _NAN), "chi_square": ((), _F, _NAN),
     "vertex_ndf": ((), _F, _NAN), "track_vertex_weight": (("T",), _F, 0.0), "vertex_n_tracks": ((), _I, 0),
     "track_chi2": (("T",), _F, _NAN), "track_dca": (("T",), _F, _NAN),

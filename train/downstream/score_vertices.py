@@ -34,13 +34,30 @@ def check_detector(export, detector):
 
 @torch.no_grad()
 def score_export(head, export, batch_size=512):
-    """scores.event_record of all events of a TrackExport, through the full vertex finder."""
+    """scores.event_record of all events of a TrackExport, through the full vertex finder, and average_z (cm): each
+    event's PrimaryVertices.beam_average instead, with no finder or fit."""
     records = []
     for events in torch.arange(len(export)).split(batch_size):
         tracks, inputs, features, truth = export.batch(events)
         use_features = head.scorer is not None and head.scorer.feature_dim > 0
-        records.append(event_record(head.from_tracks(tracks, inputs, features if use_features else None), truth))
+        features = features if use_features else None
+        record = event_record(head.from_tracks(tracks, inputs, features), truth)
+        scored = inputs if head.scorer is None else head.apply_scorer(inputs, features)
+        record["average_z"] = head.primary.beam_average(scored)[0].cpu().numpy()
+        records.append(record)
     return concat_records(records)
+
+
+def full_summary(record):
+    """scores.summary's lines, and how the average of the tracks (average_z, where the record has it) does instead."""
+    if "average_z" not in record:
+        return summary(record)
+    average = {**record, "reco_z": record["average_z"]}
+    (s, error), (gain, gain_error) = score(average), paired(average, record, lambda r: score(r)[0])
+    return [*summary(record),
+            f"without the finder and fit (error-weighted average of the tracks): {100 * s:.3g} +- {100 * error:.2g}% within "
+            f"0.25 cm, |dz| median {np.nanmedian(np.abs(average['reco_z'] - record['true_z'])[record['has_pv']]):.4f} cm; "
+            f"the finder and fit add {100 * gain:+.3g} +- {100 * gain_error:.2g}%"]
 
 
 def run_score(args):
@@ -60,14 +77,14 @@ def run_score(args):
                      args.beam_spot or saved.get("head_settings", {}).get("beam_spot", False)).to(args.device)
     record = score_export(head, export.to(args.device), args.batch_size)
     np.savez_compressed(args.out, **record)
-    print("\n".join([*summary(record), f"wrote {args.out}"]))
+    print("\n".join([*full_summary(record), f"wrote {args.out}"]))
 
 
 def run_compare(args):
     """The compare command."""
     a, b = (select(dict(np.load(path)), args.first, args.last) for path in (args.a, args.b))
     for path, record in ((args.a, a), (args.b, b)):
-        print("\n  ".join([path, *summary(record)]))
+        print("\n  ".join([path, *full_summary(record)]))
     print(f"difference, {args.b} - {args.a}:")
     for name, scale, unit, statistic in (
             ("PV within 0.25 cm in z", 100, "%", lambda r: score(r)[0]),

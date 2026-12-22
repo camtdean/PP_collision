@@ -31,9 +31,10 @@ def event_record(out, truth):
         truth: vertices (B, V, 3) cm the true primary vertices, the PV first (NaN: none); track_sv (B, T) each track's
             true SV (-1: none); sv_position (B, S, 3) cm.
 
-    Returns, per event: true_z (cm), has_pv, reco_z and sigma_z (NaN: no PV found), n_input_tracks, n_sv_true,
-    n_sv_real (the true SVs found, match_svs), n_sv_fake (the other reconstructed SVs); per real SV: sv_event, sv_length_residual (reconstructed - true decay length,
-    cm; NaN without a true PV), sv_length_sigma (its stated error).
+    Returns, per event: true_z (cm), has_pv, reco_z and sigma_z (NaN: no PV found), n_input_tracks, from_average (the
+    PV is its tracks' average), n_sv_true, n_sv_real (the true SVs found, match_svs), n_sv_fake (the other reconstructed
+    SVs); per real SV: sv_event, sv_length_residual (reconstructed - true decay length, cm; NaN without a true PV),
+    sv_length_sigma (its stated error).
     """
     a = lambda t: t.detach().cpu().numpy()  # noqa: E731
     vertices, sv_position = a(truth["vertices"]).astype(float), a(truth["sv_position"]).astype(float)
@@ -43,7 +44,8 @@ def event_record(out, truth):
         "true_z": pv[:, 2], "has_pv": np.isfinite(pv).all(-1),
         "reco_z": np.where(found, a(out["vertex_estimate"])[:, 2], np.nan),
         "sigma_z": np.where(found, np.sqrt(a(out["vertex_covariance"])[:, 2, 2]), np.nan),
-        "n_input_tracks": a(out["track_input_mask"]).sum(-1), "n_sv_true": np.isfinite(sv_position).all(-1).sum(-1)}
+        "n_input_tracks": a(out["track_input_mask"]).sum(-1), "n_sv_true": np.isfinite(sv_position).all(-1).sum(-1),
+        "from_average": a(out["vertex_from_average"])}
     valid = a(out["sv_is_valid"])
     real, match = match_svs(valid, a(out["sv_track_mask"]), a(truth["track_sv"]), sv_position.shape[1])
     record.update(n_sv_real=real.sum(-1), n_sv_fake=(valid & ~real).sum(-1))
@@ -121,10 +123,16 @@ def summary(record, window=0.25):
     at = np.nanpercentile(np.abs(dz), [50, 68, 90]) if (~missed).any() else [np.nan] * 3
     real, fake, true = (record[key].sum() for key in ("n_sv_real", "n_sv_fake", "n_sv_true"))
     number = lambda pair, scale=1: f"{scale * pair[0]:.3g} +- {scale * pair[1]:.2g}"  # noqa: E731
+    averaged, average = record.get("from_average", np.zeros_like(has_pv)), []
+    if averaged.any():
+        found = {**record, "reco_z": np.where(averaged, np.nan, record["reco_z"])}
+        average = [f"PV only the tracks' average (no vertex found): {averaged[has_pv].sum()} events; without those within "
+                   f"{window} cm: {number(score(found, window), 100)}%"]
     return [
         f"events {len(has_pv)}, with a true PV {has_pv.sum()}",
         f"PV within {window} cm in z: {number(score(record, window), 100)}%",
         f"PV found: {share(~missed)}; of the missed, with fewer than 2 input tracks: {share(few[missed])}",
+        *average,
         f"PV |dz| of those found: median {at[0]:.4f}, 68% {at[1]:.4f}, 90% {at[2]:.4f} cm",
         f"PV z pull spread: {number(pull_spread(dz, record['sigma_z'][has_pv]))}",
         f"SVs: {real} real (of {true} true), {fake} fake",

@@ -144,7 +144,8 @@ class HybridVertexHead(nn.Module):
             the event has one, the SV outputs then from that refit and measured from the refitted PV):
                 vertex_estimate (B, 3), chi_square, fit_is_valid (B,), vertex_covariance (B, 3, 3),
                 vertex_from_fallback (B,) found by a further search (the first kept none),
-                vertex_fallback_step (B,) which (0: the first, -1: none; PrimaryVertices.forward); its quality:
+                vertex_fallback_step (B,) which (0: the first, -1: none; PrimaryVertices.forward),
+                vertex_from_average (B,) the average of its tracks, with average_fallback; its quality:
                 vertex_n_tracks (B,) tracks with weight >= 0.5, vertex_ndf (B,) 2 sum(weights) - 3.
                 primary_vertices (B, V, 3) all vertices the finder kept, in the order found (V = max_vertices;
                 the PV first), primary_vertex_valid, primary_vertex_n_tracks (B, V),
@@ -194,7 +195,11 @@ class HybridVertexHead(nn.Module):
         secondary = {}
         if self.find_secondary:
             secondary, state = self._find_secondary(inputs, state, kept, step >= 0)
-        return {**tracks, **secondary, **self._primary_outputs(tracks, inputs, state, kept, step)}
+        averaged = torch.zeros_like(step, dtype=torch.bool)
+        if self.primary.average_fallback:               # after the SVs: too poor a PV to measure them from
+            state, kept, step, averaged = self.primary.average_vertices(inputs, state, kept, step)
+        return {**tracks, **secondary, **self._primary_outputs(tracks, inputs, state, kept, step),
+                "vertex_from_average": averaged}
 
     @staticmethod
     def _pv(state, valid):

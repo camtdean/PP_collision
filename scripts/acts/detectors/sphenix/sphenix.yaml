@@ -55,4 +55,5 @@ acts:                          # use_acts is on when image (or command) is set
     density_g_cm3: 0.002115    #   at 20 C, 1 atm
 
 # any other HybridVertexHead argument (HybridVertexHead's defaults otherwise)
-vertex_head: {}
+vertex_head:
+  average_fallback: true       # an event whose tracks give no vertex (often a single track): their mean z0
