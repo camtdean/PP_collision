@@ -72,11 +72,14 @@ class HybridVertexHead(nn.Module):
         base = os.path.dirname(os.path.abspath(path))
         resolve = lambda p: p if p is None else os.path.join(base, os.path.expanduser(p))  # noqa: E731 - absolute stays
         field, acts, hit_errors = d.get("field", {}), d.get("acts", {}) or {}, d.get("hit_errors_cm", {})
-        silicon = d.get("silicon_hit_errors_cm") or {}
+        silicon, beam_spot = d.get("silicon_hit_errors_cm") or {}, d.get("beam_spot_cm") or {}
         # unset keys (None) take the parts' defaults
         kwargs = {
             "Bz": field.get("bz_tesla"),
             "beam_position": d.get("beam_position_cm"),
+            "beam_spot_sigma_xy": beam_spot.get("sigma_xy"),
+            "beam_spot_z": beam_spot.get("z"),
+            "beam_spot_sigma_z": beam_spot.get("sigma_z"),
             "normalization": d.get("normalization"),
             "hit_sigma_rphi": hit_errors.get("rphi"),
             "hit_sigma_z": hit_errors.get("z"),

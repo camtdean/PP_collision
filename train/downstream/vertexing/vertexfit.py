@@ -37,7 +37,7 @@ class VertexFit(nn.Module):
     Args:
         annealing_temperatures, annealing_cut_off: the fit's annealing (ACTS example: one temperature, 1).
         fit_min_weight, fit_max_iterations, max_dist_to_lin_point (cm), max_relative_shift: the multi-vertex fit.
-        initial_variance (cm^2): the vertex prior around its seed (x, y, z).
+        initial_variance (cm^2): the vertex prior's variance on each axis, where a vertex is given no other.
         max_vertex_chi2: a track's compatibility with a vertex below which it counts as the vertex's.
         cut_softness_cm, cut_softness_sigma, cut_softness_hits: sigmoid widths of the soft cuts in cm, in
             significance and in hits; hard_cuts: ACTS's / sPHENIX's hard cuts instead.
@@ -82,24 +82,27 @@ class VertexFit(nn.Module):
     # Vertex states: (B, K) vertices, their tracks (B, K, T)
     # --------------------------------------------------------------------------------------------
 
-    def new_vertices(self, seeds, links, tracks, prior=None, guarded=False, transport=None):
+    def new_vertices(self, seeds, links, tracks, prior=None, guarded=False, transport=None, prior_variance=None):
         """
         Vertex states for seeds (B, K, 3) with link factors (B, K, T) (a track's membership, 0..1): the 3D impact
         parameters at the seed (for the compatibility), the tracks linearised at the seed, position = seed, the
-        prior (default: the seed) with initial_variance; guarded: the guarded 3D impact point (_impact_3d);
+        prior (default: the seed) with prior_variance (3,) cm^2 (x, y, z; default initial_variance on each axis);
+        guarded: the guarded 3D impact point (_impact_3d);
         transport: the tracks already transported to the seeds (_transport's, (B, K, T)).
         """
         perigee, cov, bz, beam = tracks["perigee"], tracks["covariance"], tracks["bz"], tracks["beam"]
         finite = seeds.nan_to_num()          # unused slots (NaN seeds) get finite stand-ins (weight 0)
         point = finite.unsqueeze(2)
         expand = lambda v: v.unsqueeze(1).expand(-1, seeds.shape[1], *v.shape[1:])  # noqa: E731
+        variance = seeds.new_tensor([self.initial_variance] * 3 if prior_variance is None else prior_variance).expand(
+            seeds.shape)
         impact = _guarded_impact_with_jacobian if guarded else _impact_with_jacobian
         loc, axes, J = impact(expand(perigee), expand(bz), beam, point)
         A, B, q_minus_c, G = _linearise(expand(perigee), expand(cov), expand(bz), beam, point, transport)
         return {"seed": seeds, "prior": finite if prior is None else prior.nan_to_num(), "position": finite,
                 "lin_point": finite, "links": links, "ip_loc": loc, "ip_axes": axes,
                 "ip_weight": torch.linalg.inv(J @ expand(cov) @ J.transpose(-1, -2)),
-                "covariance": torch.diag_embed(seeds.new_full(seeds.shape, self.initial_variance)),
+                "prior_variance": variance, "covariance": torch.diag_embed(variance),
                 "compatibility": torch.full_like(links, torch.inf), "weight": torch.zeros_like(links),
                 "chi2": seeds.new_zeros(seeds.shape[:2]), "ndf": seeds.new_full(seeds.shape[:2], -3.0),
                 **dict(zip(_LINEARISATION, (A, B, q_minus_c, G, *_project(A, B, G)), strict=True))}
@@ -113,7 +116,8 @@ class VertexFit(nn.Module):
         B[..., 2:, :] = torch.eye(3, dtype=dtype, device=device)
         return {"seed": zeros(3) + torch.nan, "prior": zeros(3), "position": zeros(3), "lin_point": zeros(3),
                 "links": zeros(n_tracks), "ip_loc": zeros(n_tracks, 2), "ip_axes": zeros(n_tracks, 2, 3),
-                "ip_weight": eye(2, n_tracks), "covariance": eye(3) * self.initial_variance,
+                "ip_weight": eye(2, n_tracks), "prior_variance": zeros(3) + self.initial_variance,
+                "covariance": eye(3) * self.initial_variance,
                 "compatibility": zeros(n_tracks) + torch.inf, "weight": zeros(n_tracks), "chi2": zeros(),
                 "ndf": zeros() - 3.0,
                 **dict(zip(_LINEARISATION, (A, B, zeros(n_tracks, 5), G, *_project(A, B, G)), strict=True))}
@@ -141,7 +145,7 @@ class VertexFit(nn.Module):
         """
         A, G_B, AtG_B = state["A"], state["G_B"], state["AtG_B"]
         w = weight[..., None, None]
-        prior_info = torch.eye(3, dtype=A.dtype, device=A.device) / self.initial_variance
+        prior_info = torch.diag_embed(1 / state["prior_variance"])
         rhs = (prior_info @ state["prior"].unsqueeze(-1)).squeeze(-1) + (
             w.squeeze(-1) * (AtG_B @ state["q_minus_c"].unsqueeze(-1)).squeeze(-1)).sum(-2)
         covariance = torch.linalg.inv(prior_info + (w * AtG_B @ A).sum(-3))
@@ -171,8 +175,8 @@ class VertexFit(nn.Module):
             moved = (old[..., :2] - state["lin_point"][at][..., :2]).norm(dim=-1) > self.max_dist_to_lin_point
             state["lin_point"] = state["lin_point"].index_put((at[0][moved], at[1][moved]), old[moved])
             self._relinearise(state, (at[0][moved], at[1][moved]), tracks)
-            fitted = {key: state[key][at] for key in ("seed", "prior", "ip_loc", "ip_axes", "ip_weight", "A",
-                                                      "q_minus_c", "G_B", "AtG_B")}
+            fitted = {key: state[key][at] for key in ("seed", "prior", "prior_variance", "ip_loc", "ip_axes",
+                                                      "ip_weight", "A", "q_minus_c", "G_B", "AtG_B")}
             state["compatibility"] = state["compatibility"].index_put(at, self.compatibility(fitted, old))
             # weight = f exp(-chi2/2T) / (exp(-cut/2T) + sum over the track's vertices f_v exp(-chi2_v/2T))
             t2 = 2.0 * temperatures[min(iteration, len(temperatures) - 1)]

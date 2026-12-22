@@ -12,6 +12,11 @@ field:
 
 beam_position_cm: [0.0, 0.0]   # beam line in x-y; the perigee reference
 
+beam_spot_cm:                  # the primary vertices' prior on the beam line, used with beam_spot: true (vertex_head)
+  sigma_xy: 0.01               # width in x and y (the simulated vertices' core)
+  z: 0.0                       # centre in z
+  sigma_z: 10.0                # width in z (the simulated vertices: 6.9)
+
 # the dataset's hit normalization (TPCBatchDataset, fm4npp/datasets/dataset.py)
 normalization:
   eta_lim: [-2.0, 2.0]

@@ -72,6 +72,8 @@ class PrimaryVertices(nn.Module):
         pv_fallback, fallback_preselection: events where the finder keeps no vertex (ACTS: none) are searched again
             with the tracks' preselection relaxed, step by step, to each (tracks_max_z_interval cm,
             tracks_max_significance) of fallback_preselection (keeping a vertex as ACTS does). Off with hard_cuts.
+        beam_spot: each vertex's prior is the beam spot, centred on the beam line at z = beam_spot_z (cm), with widths
+            beam_spot_sigma_xy and beam_spot_sigma_z (cm); off (ACTS): the density seed, with VertexFit's initial_variance.
     """
     def __init__(
         self,
@@ -85,10 +87,16 @@ class PrimaryVertices(nn.Module):
         max_vertices: int = 10,
         pv_fallback: bool = True,
         fallback_preselection: tuple = ((0.3, 7.0), (1.0, 10.0)),
+        beam_spot: bool = False,
+        beam_spot_sigma_xy: float = 0.01,
+        beam_spot_z: float = 0.0,
+        beam_spot_sigma_z: float = 10.0,
     ):
         super().__init__()
         if max_vertices < 1:
             raise ValueError("max_vertices must be at least 1")
+        if beam_spot_sigma_xy <= 0 or beam_spot_sigma_z <= 0:
+            raise ValueError("beam_spot_sigma_xy and beam_spot_sigma_z must be > 0")
         self.vertex_fit = vertex_fit
         self.seed_d0_significance = seed_d0_significance
         self.seed_z0_significance = seed_z0_significance
@@ -98,6 +106,10 @@ class PrimaryVertices(nn.Module):
         self.max_merge_vertex_significance = max_merge_vertex_significance
         self.max_vertices = max_vertices
         self.pv_fallback = pv_fallback
+        self.beam_spot = beam_spot
+        self.beam_spot_sigma_xy = beam_spot_sigma_xy
+        self.beam_spot_z = beam_spot_z
+        self.beam_spot_sigma_z = beam_spot_sigma_z
         self.fallback_preselection = tuple(tuple(float(v) for v in step) for step in fallback_preselection)
 
     def forward(self, tracks):
@@ -145,6 +157,7 @@ class PrimaryVertices(nn.Module):
         pool = tracks["input"].clone()
         alive = pool.sum(-1) >= 2
         events = torch.arange(n_events, device=track_weight.device)
+        prior_variance = ([self.beam_spot_sigma_xy ** 2] * 2 + [self.beam_spot_sigma_z ** 2]) if self.beam_spot else None
         for _ in range(n_tracks):                   # each pass takes >= 1 track from the pool of alive events
             alive = alive & ~kept.all(dim=1)
             if not alive.any():
@@ -154,7 +167,7 @@ class PrimaryVertices(nn.Module):
                               self.seed_d0_significance, self.seed_z0_significance)
             alive = alive & torch.isfinite(z)
             seed = torch.cat([tracks["beam"].expand(n_events, 2), z.nan_to_num().unsqueeze(-1)], -1)
-            prior = seed
+            prior = torch.cat([seed[:, :2], torch.full_like(seed[:, 2:], self.beam_spot_z)], -1) if self.beam_spot else seed
             links, *transport = self._links(seed, tracks, preselection)
             # no track: move the seed to the nearest unused track's z0 and try again
             empty = alive & ~(links > 0.5).any(dim=1)
@@ -170,9 +183,10 @@ class PrimaryVertices(nn.Module):
                 break
             new = torch.zeros_like(kept)
             new[events[alive], slot[alive]] = True
-            # the new vertex's state (its prior: the density seed, also where the seed moved)
+            # the new vertex's state (its prior: the beam spot, or the density seed, also where the seed moved)
             fresh = vertex_fit.new_vertices(seed[alive].unsqueeze(1), links[alive].unsqueeze(1), _events(tracks, alive),
-                                            prior[alive].unsqueeze(1), transport=[v[alive].unsqueeze(1) for v in transport])
+                                            prior[alive].unsqueeze(1), transport=[v[alive].unsqueeze(1) for v in transport],
+                                            prior_variance=prior_variance)
             for key, value in fresh.items():
                 state[key] = state[key].index_put((events[alive], slot[alive]), value[:, 0])
             # the vertices to fit: the new one and every kept vertex connected to it through shared tracks
