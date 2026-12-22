@@ -26,37 +26,43 @@ def alteration(kind, detector, shift=0.1, resolution=1.5, drop=0.1):
 
 
 def alter_hits(points, padding_mask, normalization, beam_shift=(0.0, 0.0), extra_sigma_rphi=0.0, extra_sigma_z=0.0, drop=0.0,
-               generator=None, pad_value=-100.0):
+               generator=None, pad_value=-100.0, origin=None):
     """
     Args:
         points: (B, N, 4) normalized hits; padding_mask: (B, N), True = real; normalization: TPC_NORMALIZATION's keys.
-        beam_shift: (x, y) cm by which every hit moves; extra_sigma_rphi, extra_sigma_z: cm of Gaussian smearing;
-            drop: probability that a hit is lost.
+        beam_shift: (x, y) cm by which the particles' origins move: each hit goes to where its track, moved along, crosses
+            the hit's radius (the detector stays; a bent track also turns, by less than 1 mrad).
+        extra_sigma_rphi, extra_sigma_z: cm of Gaussian smearing; drop: probability that a hit is lost.
         generator: of the random numbers, on points's device; pad_value: of the padded rows.
+        origin: (B, N, 3) cm where each hit's particle comes from, for beam_shift's change of z (None or not finite: the
+            detector's centre).
 
     Returns:
-        points, padding_mask: the altered hits, the real ones first (after a shift again by radius, as the dataset
-        orders them); kept: (B, M) the row each came from (for its truth).
+        points, padding_mask: the altered hits, the real ones first, in their order; kept: (B, M) the row each came from
+        (for its truth).
     """
     kept = torch.arange(points.shape[1], device=points.device).expand(padding_mask.shape)
     if not (any(beam_shift) or extra_sigma_rphi or extra_sigma_z or drop):
         return points, padding_mask, kept
     random = lambda draw: draw(padding_mask.shape, generator=generator, device=points.device, dtype=torch.float64)  # noqa: E731
-    new, order = points.clone(), kept.double()
+    new = points.clone()
     if any(beam_shift) or extra_sigma_rphi or extra_sigma_z:
         scale = lambda v, name: (v - normalization[name][0]) / (normalization[name][1] - normalization[name][0])  # noqa: E731
         xyz, r = _unnormalize_hits(points.double(), normalization)
-        x, y, z = xyz[..., 1] + beam_shift[0], xyz[..., 2] + beam_shift[1], xyz[..., 3]
+        x, y, z = xyz[..., 1:].unbind(-1)
+        phi = torch.atan2(y, x)
         if any(beam_shift):
-            r = torch.hypot(x, y)
-            order = r
-            new[..., 3] = scale(r, "r_lim").to(new.dtype)
-        phi = torch.atan2(y, x) + extra_sigma_rphi * random(torch.randn) / r
+            start = torch.zeros_like(xyz[..., 1:]) if origin is None else origin.to(xyz)
+            start = torch.where(torch.isfinite(start).all(-1, keepdim=True), start, 0.0)
+            slope = (z - start[..., 2]) / torch.hypot(x - start[..., 0], y - start[..., 1]).clamp(min=1.0)
+            z = z - slope * (beam_shift[0] * torch.cos(phi) + beam_shift[1] * torch.sin(phi))
+            phi = phi + (beam_shift[1] * torch.cos(phi) - beam_shift[0] * torch.sin(phi)) / r
+        phi = phi + extra_sigma_rphi * random(torch.randn) / r
         z = z + extra_sigma_z * random(torch.randn)
         new[..., 1] = scale(torch.asinh(z / r), "eta_lim").to(new.dtype)
         new[..., 2] = scale(torch.remainder(phi + math.pi, 2 * math.pi) - math.pi, "phi_lim").to(new.dtype)
     real = padding_mask & (random(torch.rand) >= drop)
-    kept = torch.where(real, order, torch.inf).argsort(dim=1, stable=True)[:, :max(1, int(real.sum(dim=1).max()))]
+    kept = torch.where(real, kept.double(), torch.inf).argsort(dim=1, stable=True)[:, :max(1, int(real.sum(dim=1).max()))]
     real = real.gather(1, kept)
     return new.gather(1, kept.unsqueeze(-1).expand(-1, -1, new.shape[-1])).masked_fill(~real.unsqueeze(-1), pad_value), real, kept
 

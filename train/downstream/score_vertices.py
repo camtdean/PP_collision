@@ -96,18 +96,11 @@ def load_export(args):
     return TrackExport(args.export, args.first, args.last) if saved["scorer"]["feature_dim"] else export, saved
 
 
-def scorer_hash(path):
-    """The SHA-256 of a track scorer's file (None: no scorer)."""
-    return make_fingerprint({"track_scorer": path}, {})["files"]["track_scorer"]
-
-
-def load_calibration(path, export, track_scorer):
+def load_calibration(path, export):
     """The settings in a calibration file (calibrate_vertices.py); ValueError unless it was measured on tracks made like
-    export's and altered the same way, with this scorer file."""
+    export's and altered the same way."""
     calibration, info = Calibration.load(path)
     check_fingerprint(info["fingerprint"], export.fingerprint, ignore={*DATA_SETTINGS} - {"alter", "alter_hits"})
-    if info["track_scorer"] != scorer_hash(track_scorer):
-        raise ValueError(f"{path} was measured with another track scorer (or with or without one)")
     return calibration.settings()
 
 
@@ -120,7 +113,7 @@ def run_score(args):
             print(f"WARNING: the scorer was trained or selected on {seen} of these events: leave them out (--first, --last)")
     head = load_head(args.detector, saved.get("scorer"), saved.get("state_dict"),
                      args.beam_spot or saved.get("head_settings", {}).get("beam_spot", False), **(
-                         {"calibration": load_calibration(args.calibration, export, args.track_scorer)} if args.calibration
+                         {"calibration": load_calibration(args.calibration, export)} if args.calibration
                          else {})).to(args.device)
     record = score_export(head, export.to(args.device), args.batch_size)
     np.savez_compressed(args.out, **record)

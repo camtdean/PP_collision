@@ -1,7 +1,8 @@
 """
 calibration.py: self-calibration of HybridVertexHead's tracks, from the tracks alone (no truth, no retraining): Calibration,
 the beam line's shift in x and y and one factor on all track errors; calibrate measures them, calibration_losses trains
-them. cm.
+them. cm. The factor is meant relative to the simulation (reference), whose own misstated errors the vertex cuts and the track
+scorers are made for; one calibration serves every head.
 
 It cannot see what all tracks of an event share (a common z shift, field distortions), nor errors wrong by different
 factors for different tracks.
@@ -137,8 +138,8 @@ def split_pulls(head, inputs, generator, prior_sigma_z=10.0):
     stated error (n,): of the events with >= 4, a density seed (where both fits start) and two tracks in each fit.
 
     Args:
-        head: a HybridVertexHead (its scorer and calibration are not applied here); inputs: TrackBuilder's second dict, also
-            calibrated or scored (apply_scorer).
+        head: a HybridVertexHead (its calibration is not applied here, nor its scorer: that sees all tracks of an event, so
+            the halves would not be independent); inputs: TrackBuilder's second dict, also calibrated.
         generator: of the halves, on inputs' device; prior_sigma_z: cm of the vertices' prior in z, wide: it is
             common to the two.
     """
@@ -146,50 +147,46 @@ def split_pulls(head, inputs, generator, prior_sigma_z=10.0):
     if not enough.any():
         return (inputs["weight"].new_zeros(0),) * 2
     tracks = _events(inputs, enough)
-    used, score = tracks["input"], tracks.get("pv_score", torch.ones_like(tracks["weight"]))
-    z = head.primary.seed_z(tracks, tracks["weight"] * score)
+    used = tracks["input"]
+    z = head.primary.seed_z(tracks, tracks["weight"])
     order = torch.rand(used.shape, generator=generator, device=used.device).masked_fill(~used, 2.0).argsort(-1).argsort(-1)
     first = order < used.sum(-1, keepdim=True) // 2
     seeds = torch.cat([tracks["beam"].expand(len(z), 2), z.nan_to_num().unsqueeze(-1)], -1).unsqueeze(1).expand(-1, 2, -1)
-    state = head.vertex_fit.fit_once(seeds, torch.stack([used & first, used & ~first], 1) * score.unsqueeze(1), tracks, score=(
-        score.unsqueeze(1)), prior_variance=[head.vertex_fit.initial_variance] * 2 + [prior_sigma_z ** 2])
+    state = head.vertex_fit.fit_once(seeds, torch.stack([used & first, used & ~first], 1).to(z.dtype), tracks, prior_variance=[
+        head.vertex_fit.initial_variance] * 2 + [prior_sigma_z ** 2])
     ok = torch.isfinite(z) & ((state["weight"] >= 0.5).sum(-1) >= 2).all(-1)
     return ((state["position"][:, 0, 2] - state["position"][:, 1, 2])[ok],
             state["covariance"][..., 2, 2].sum(-1).sqrt()[ok])
 
 
-def _scored(head, inputs, features):
-    """inputs with the head's scores, if it has a scorer."""
-    return inputs if head.scorer is None else head.apply_scorer(inputs, features)
-
-
 @torch.no_grad()
-def calibrate(head, export, seed=0, batch_size=512, min_splits=200, tolerance=0.01, max_rounds=5):
+def calibrate(head, export, seed=0, batch_size=512, min_splits=200, tolerance=0.01, max_rounds=5, reference=(1.0, 0.0)):
     """
-    The Calibration of a TrackExport's events for head (without the one head has): the beam line (fit_beam), then the error
-    scale that makes split_pulls' spread 1, with the head's scorer applied.
+    The Calibration of a TrackExport's events (without the one head has): the beam line (fit_beam), then the error scale: the
+    one that makes split_pulls' spread 1, divided by the simulation's.
 
     Args:
         seed: of the random halves, the same in each round; batch_size: events per call.
         min_splits: ValueError with fewer usable events in split_pulls.
         tolerance, max_rounds: the error scale is measured again with the last one applied until it changes by less than
             this share, at most this often.
+        reference: measured_scale and measured_scale_error of the simulation's info; (1, 0): none, honest errors.
 
     Returns:
-        the Calibration and info: beam_xy_error (cm), error_scale_error, last_change (the last round's share), settled
-        (whether it is below tolerance), n_tracks,
+        the Calibration and info: beam_xy_error (cm), measured_scale (before the division) and its error, reference_scale,
+        error_scale_error, last_change (the last round's share), settled (whether it is below tolerance), n_tracks,
         n_events, n_splits.
     """
     batches = torch.arange(len(export)).split(batch_size)
     xy, xy_error = fit_beam(export.batch(events)[1] for events in batches)
-    scale, use_features = 1.0, head.scorer is not None and head.scorer.feature_dim > 0
+    scale = 1.0
     for _ in range(max_rounds):
         calibration = Calibration(xy.tolist(), scale).to(xy.device)
         generator, pulls, n_tracks = torch.Generator(xy.device).manual_seed(seed), [], 0
         for events in batches:
-            _, inputs, features, _ = export.batch(events)
+            inputs = export.batch(events)[1]
             n_tracks += inputs["input"].sum().item()
-            pulls.append(split_pulls(head, _scored(head, calibration(inputs), features if use_features else None), generator))
+            pulls.append(split_pulls(head, calibration(inputs), generator))
         difference, sigma = (torch.cat(v).cpu().numpy() for v in zip(*pulls, strict=True))
         if len(difference) < min_splits:
             raise ValueError(f"{len(difference)} usable splits are too few to measure the error scale: {min_splits} needed")
@@ -197,23 +194,25 @@ def calibrate(head, export, seed=0, batch_size=512, min_splits=200, tolerance=0.
         scale *= spread
         if abs(spread - 1) < tolerance:
             break
-    return Calibration(xy.tolist(), scale), {
-        "beam_xy_error": xy_error.tolist(), "error_scale_error": scale * spread_error / spread, "last_change": spread - 1,
-        "settled": abs(spread - 1) < tolerance,
-        "n_tracks": n_tracks, "n_events": len(export), "n_splits": len(difference)}
+    share = spread_error / spread
+    return Calibration(xy.tolist(), scale / reference[0]), {
+        "beam_xy_error": xy_error.tolist(), "measured_scale": scale, "measured_scale_error": scale * share,
+        "reference_scale": reference[0], "error_scale_error": scale / reference[0] * math.hypot(share, reference[1] / reference[0]),
+        "last_change": spread - 1, "settled": abs(spread - 1) < tolerance, "n_tracks": n_tracks,
+        "n_events": len(export), "n_splits": len(difference)}
 
 
-def calibration_losses(calibration, head, inputs, generator, features=None, dof=4.0):
+def calibration_losses(calibration, head, inputs, generator, reference_scale=1.0, dof=4.0):
     """
     The losses (error_nll, dof) for a trainable calibration: beam, of the input tracks' d0 from its beam line (moves beam_xy
     only; least at fit_beam's result), and split, of split_pulls (moves the error scale only; least at calibrate's for
-    Gaussian pulls, above it when some are far off). 0 without tracks.
+    Gaussian pulls, above it when some are far off; reference_scale: the simulation's measured_scale). 0 without tracks.
     """
     moved, used = calibration(inputs), inputs["input"]
     weight = inputs["weight"][used]
     beam = error_nll(moved["perigee"][..., 0][used], moved["covariance"][..., 0, 0][used].detach().sqrt(), dof)
     with torch.no_grad():
-        difference, sigma = split_pulls(head, _scored(head, moved, features), generator)
+        difference, sigma = split_pulls(head, moved, generator)
     log_scale = calibration.log_error_scale
-    split = error_nll(difference, sigma * (log_scale - log_scale.detach()).exp(), dof)
+    split = error_nll(difference, sigma * reference_scale * (log_scale - log_scale.detach()).exp(), dof)
     return {"beam": (weight * beam).sum() / weight.sum().clamp(min=1e-300), "split": split.sum() / max(1, len(split))}

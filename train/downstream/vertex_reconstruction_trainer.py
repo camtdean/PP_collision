@@ -935,7 +935,7 @@ class DownstreamTrainer():
     def _altered(self, grouped, label, reg, mask, generator, hits):
         """A loader batch with alter_hits's settings hits: the hits, and their truth with them."""
         grouped, mask, kept = alter_hits(grouped, mask, self.vertex_head.tracks.detector.normalization, generator=generator,
-                                         pad_value=PAD_VALUE, **hits)
+                                         pad_value=PAD_VALUE, origin=reg[..., 3:6], **hits)
         label, reg = label.gather(1, kept), reg.gather(1, kept.unsqueeze(-1).expand(-1, -1, reg.shape[-1])).clone()
         reg[..., 3:5] += reg.new_tensor(hits.get("beam_shift", (0.0, 0.0)))
         return grouped, label, reg, mask

@@ -306,7 +306,7 @@ ACTS: none. Maths: —.
 ### 6.1 Self-calibration (`calibration`, off by default)
 
 Three numbers correct what the simulation gets wrong for all tracks alike: the beam line's shift
-$\boldsymbol{\delta} = (\delta_x, \delta_y)$ and one factor $s$ on all errors. Every track is re-expressed at the shifted
+$\boldsymbol{\delta} = (\delta_x, \delta_y)$ and one factor $s$ on all errors, relative to the simulation's. Every track is re-expressed at the shifted
 beam line (§7, the perigee at a point) and its covariance scaled:
 
 $$
@@ -338,27 +338,36 @@ $$
 \frac{z_1 - z_2}{\sqrt{\sigma_{z,1}^2 + \sigma_{z,2}^2}}
 $$
 
-has spread (§16) 1 if the errors are right. $s$ is multiplied by the spread and the split repeated until it changes by
-less than 1% (at most 5 times). With a track scorer (§6.2), its $p$ and $k$ are applied first, so each scorer needs its own
-calibration. Fewer than 200 usable splits are refused.
+has spread (§16) 1 if the errors are right. A factor $\hat s$ is multiplied by the spread and the split repeated until it
+changes by less than 1% (at most 5 times). The simulation's own errors are misstated too, and the cuts (§9–§12) and a scorer's
+$k$ (§6.2) are made for them as they are. So only the difference is corrected:
+
+$$
+s = \frac{\hat s_\text{data}}{\hat s_\text{simulation}},\qquad
+\frac{\sigma_s^2}{s^2} = \frac{\sigma_{\hat s,\text{data}}^2}{\hat s_\text{data}^2} + \frac{\sigma_{\hat s,\text{simulation}}^2}{\hat s_\text{simulation}^2},
+$$
+
+both measured the same way (`--reference`; without it $s = \hat s_\text{data}$). The scorer is not applied in this measurement: it
+sees all tracks of the event, so the two halves would not be independent. One calibration serves every head. Fewer than 200
+usable splits are refused.
 
 **By gradient.** `calibration_losses` gives the same three numbers a loss each: $\ell$ (§15.2) of the $d_0$ at the shifted
-beam line, for $\boldsymbol{\delta}$ only, and $\ell$ of $z_1 - z_2$, for $s$ only. The two values of $s$ agree for Gaussian pulls;
+beam line, for $\boldsymbol{\delta}$ only, and $\ell$ of $z_1 - z_2$ with its $\sigma \times \hat s_\text{simulation}$, for $s$ only. The two values of $s$ agree for Gaussian pulls;
 far pulls raise the loss's more than the median's (10% of them 5 times wider: 1.23 against 1.10).
 
 **Limits.** The split cannot see what all tracks of an event share (a common $z$ shift, field distortions), and one
 factor cannot mend errors that are wrong by different factors for different tracks. On toy events $s$ comes out 3–4% too
 small, since each fit drops its least compatible tracks. The cut $\lvert d_0\rvert < 1$ cm is applied before the
-calibration: a beam off by several mm belongs in `beam_position`, with new tracks. The SV cuts (§12) were tuned with the
-errors $\times$ 2.5; smaller errors let more fake SVs through.
+calibration: a beam off by several mm belongs in `beam_position`, with new tracks. Without
+a reference the errors shrink below those the SV cuts (§12) were tuned with ($\times$ 2.5), and more fake SVs pass.
 
 **Differs from ACTS:** ACTS's vertexing has no such step.
 
-**Sources** — Code: [calibration.py:Calibration](../train/downstream/vertexing/calibration.py#L21),
-[calibration.py:fit_beam](../train/downstream/vertexing/calibration.py#L94),
-[calibration.py:split_pulls](../train/downstream/vertexing/calibration.py#L134),
-[calibration.py:calibrate](../train/downstream/vertexing/calibration.py#L167),
-[calibration.py:calibration_losses](../train/downstream/vertexing/calibration.py#L206).
+**Sources** — Code: [calibration.py:Calibration](../train/downstream/vertexing/calibration.py#L22),
+[calibration.py:fit_beam](../train/downstream/vertexing/calibration.py#L95),
+[calibration.py:split_pulls](../train/downstream/vertexing/calibration.py#L135),
+[calibration.py:calibrate](../train/downstream/vertexing/calibration.py#L163),
+[calibration.py:calibration_losses](../train/downstream/vertexing/calibration.py#L205).
 ACTS: none. Maths: M-estimator and its sandwich covariance [13].
 
 ### 6.2 Track scorer (`scorer`, off by default)
@@ -1024,7 +1033,7 @@ one's position. Gradients flow through the weights and the covariance, not throu
 linearisation points. The search itself (keep, delete, repeat) has no gradient and is used only for validation and scoring.
 
 **Variation.** Each training event is changed at random, so that the scorer tolerates a somewhat different detector
-([variation.py:vary_tracks](../train/downstream/vertexing/variation.py#L64)): errors $\times f$, $f \in [1, 1.5]$, with $d_0$ and
+([variation.py:vary_tracks](../train/downstream/vertexing/variation.py#L70)): errors $\times f$, $f \in [1, 1.5]$, with $d_0$ and
 $z_0$ smeared to match, by $\sqrt{f^2 - 1}$ of their true errors, 0.71 of the stated ones (`--vary_true_error_ratio`; measured on
 simulation at `track_error_scale` 2.5); the stated errors alone up to 10% too large or small; the event moved by up to 0.02 cm in $x$ and
 $y$ under a fixed beam line; 10% of the tracks dropped. The backbone's features are not varied.
@@ -1085,7 +1094,8 @@ $S_B - S_A$ more than twice its error; at most 10% fewer real SVs than the untra
 the pull spreads of the PV $z$ and the SV decay length between 0.8 and 1.2. Within one error of its limit a check says
 "can't tell"; the few SVs' pull spread fails only when more than twice its error outside.
 
-**From simulation to data.** Exports of the same events with altered hits (beam moved 0.1 cm, resolution
+**From simulation to data.** Exports of the same events with altered hits (beam moved 0.1 cm with the hits
+kept at their radii, resolution
 $\times$ 1.5, 10% of the hits lost: [variation.py:alter_hits](../train/downstream/vertexing/variation.py#L28)) show whether
 a scorer survives those changes, before and after the self-calibration (§6.1): on none of them may $S$ be below the untrained
 hybrid's by more than twice the paired error. `score_vertices.py average` checks that and gives the mean difference, its
