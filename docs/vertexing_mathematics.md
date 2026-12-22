@@ -17,9 +17,14 @@ TrackBuilder (tracks.py, with hitfit.py, acts.py, detector.py)
    │  §5  optional: ACTS Kalman refit of the hits + propagation to the perigee (through material)
    │  §6  usable tracks and their weights
    ▼
+tracks corrected and scored, both optional (calibration.py, trackscorer.py)
+   │  §6.1  self-calibration: the beam line and the errors' scale
+   │  §6.2  track scorer: each track's score p and z0 error factor k
+   ▼
 vertices (primaryvertex.py, secondaryvertex.py on vertexfit.py; helix geometry in helix_tools.py)
    │  §7–9   helix geometry, Kalman vertex update, adaptive multi-vertex fit
    │  §10    primary vertices: ACTS's adaptive multi-vertex finder (AMVF); PV = first vertex kept
+   │         (none kept: looser searches, then the average of the tracks)
    │  §11    soft cuts
    │  §12    secondary vertices: sPHENIX-style pair seeds, same vertex fit
    │  §13    joint PV + SV refit
@@ -27,8 +32,10 @@ vertices (primaryvertex.py, secondaryvertex.py on vertexfit.py; helix geometry i
 vertex outputs (hybridvertexhead.py: HybridVertexHead.forward)
 ```
 
-`HybridVertexHead` ([hybridvertexhead.py:HybridVertexHead](../train/downstream/vertexing/hybridvertexhead.py#L42)) is `TrackBuilder` followed by
-the vertex finding (`PrimaryVertices`, `SecondaryVertices` on `VertexFit`); [`from_detector`](../train/downstream/vertexing/hybridvertexhead.py#L68) reads the settings from a detector file
+Training: §15. How a head is judged: §16.
+
+`HybridVertexHead` ([hybridvertexhead.py:HybridVertexHead](../train/downstream/vertexing/hybridvertexhead.py#L47)) is `TrackBuilder` followed by
+the vertex finding (`PrimaryVertices`, `SecondaryVertices` on `VertexFit`); [`from_detector`](../train/downstream/vertexing/hybridvertexhead.py#L87) reads the settings from a detector file
 (e.g. [`scripts/acts/detectors/sphenix/sphenix.yaml`](../scripts/acts/detectors/sphenix/sphenix.yaml)).
 
 ## 1. Conventions and units
@@ -253,15 +260,14 @@ the field only. The covariance is transported. If the propagation fails, the tra
 ### 5.4 Refit fallback
 
 Where the refit failed but the propagation succeeded, the perigee covariance is inflated:
-$C \leftarrow s_f\,C$, $s_f = 100$ (`acts_kalman_fallback_covariance_scale`; $\ln s_f$ is learnable with
-`learn_weights`).
+$C \leftarrow s_f\,C$, $s_f = 100$ (`acts_kalman_fallback_covariance_scale`).
 
 **Differs from ACTS:** the start state comes from our hit fit (§3), not from ACTS's seeding; the measurement planes are
 built per hit (sPHENIX fits on its detector surfaces); the fallback is a soft down-weighting instead of dropping the
 track. No gradient flows through ACTS.
 
 **Sources** — Code: [acts.py:ActsPropagator.perigee_tracks](../train/downstream/vertexing/acts.py#L117) (start state, hits),
-[tracks.py:TrackBuilder._acts_tracks](../train/downstream/vertexing/tracks.py#L113) (fallback), [acts.py:_ActsWorker.propagate](../train/downstream/vertexing/acts.py#L199),
+[tracks.py:TrackBuilder._acts_tracks](../train/downstream/vertexing/tracks.py#L108) (fallback), [acts.py:_ActsWorker.propagate](../train/downstream/vertexing/acts.py#L199),
 [acts_worker.py:build_propagator](../scripts/acts/acts_worker.py#L55),
 [perigee_propagator.cpp:propagate](../scripts/acts/perigee_propagator/perigee_propagator.cpp#L150),
 [perigee_propagator.cpp:refit](../scripts/acts/perigee_propagator/perigee_propagator.cpp#L279),
@@ -285,18 +291,108 @@ A track is **usable** if its perigee and covariance are finite, $p_T \ge 0.25$ G
 $\lvert d_0\rvert < 1$ cm (`valid_radius`). Its **weight** is
 
 $$
-w = P(\text{real})\cdot\mathbb{1}[\text{usable}],
+w = P(\text{real})\cdot\mathbb{1}[\text{usable}].
 $$
 
-with `learn_weights`: $\times$ a softplus MLP of (class_probs, $q/(p_T+1)$, $\theta$, $\sin\phi$, $\cos\phi$), and the two
-cuts as straight-through gates (hard forward, sigmoid gradient backward). Tracks with $w > 0$ enter the vertex finder;
-$w$ multiplies each track's weight in every vertex fit (§9).
+Tracks with $w > 0$ enter the vertex finder; $w$ multiplies each track's weight in every vertex fit (§9).
 
 **Differs from ACTS:** ACTS's vertexing has no per-track weight ($w = 1$); here it is the track finder's
-$P(\text{real})$ and a place for learning.
+$P(\text{real})$.
 
-**Sources** — Code: [tracks.py:TrackBuilder._usable](../train/downstream/vertexing/tracks.py#L62),
-[tracks.py:TrackBuilder._weighted](../train/downstream/vertexing/tracks.py#L137).
+**Sources** — Code: [tracks.py:TrackBuilder._usable](../train/downstream/vertexing/tracks.py#L53),
+[tracks.py:TrackBuilder._weighted](../train/downstream/vertexing/tracks.py#L133).
+ACTS: none. Maths: —.
+
+### 6.1 Self-calibration (`calibration`, off by default)
+
+Three numbers correct what the simulation gets wrong for all tracks alike: the beam line's shift
+$\boldsymbol{\delta} = (\delta_x, \delta_y)$ and one factor $s$ on all errors. Every track is re-expressed at the shifted
+beam line (§7, the perigee at a point) and its covariance scaled:
+
+$$
+\mathbf{q} \leftarrow \mathbf{q}'(\mathbf{b} + \boldsymbol{\delta}),\qquad
+C \leftarrow s^2\,J C J^T,\qquad \mathbf{b} \leftarrow \mathbf{b} + \boldsymbol{\delta} .
+$$
+
+This is not the beam spot of §10: it moves the line the tracks are measured from and pulls no vertex. The three numbers
+are measured on the tracks themselves, without truth and without retraining (`calibrate_vertices.py`).
+
+**Beam line.** Tracks from a beam at $\boldsymbol{\delta}$ have $d_0 = -\delta_x\sin\phi + \delta_y\cos\phi$ on average.
+With $\mathbf{g}_i = (-\sin\phi_i, \cos\phi_i)$ and $r_i = d_{0,i} - \mathbf{g}_i\cdot\boldsymbol{\delta}$, the
+Student-t fit ($\nu = 4$; 20 reweighted least-squares steps) solves
+
+$$
+\sum_i u_i\,r_i\,\mathbf{g}_i = 0,\qquad u_i = \frac{w_i(\nu + 1)}{\nu\sigma_{d_0,i}^2 + r_i^2},
+$$
+
+so a displaced track counts little. Its covariance is the sandwich $H^{-1}KH^{-1}$, with $H = \sum_i w_i(\nu + 1)
+\frac{\nu\sigma_i^2 - r_i^2}{(\nu\sigma_i^2 + r_i^2)^2}\mathbf{g}_i\mathbf{g}_i^T$ and $K = \sum_e\mathbf{k}_e\mathbf{k}_e^T$,
+$\mathbf{k}_e = \sum_{i\in e}u_ir_i\mathbf{g}_i$ over the tracks of event $e$: right also when the stated errors are wrong,
+and when an event's tracks are off together. Fewer than 200 tracks or 50 events, or an error above 0.02 cm in $x$ or $y$ (all tracks in
+one direction), is refused.
+
+**Error scale.** Each event with at least 4 tracks is split at random into two halves, each fitted on its own (§15.2's
+single fit, all tracks of the half linked, a prior 10 cm wide in $z$). The pull
+
+$$
+\frac{z_1 - z_2}{\sqrt{\sigma_{z,1}^2 + \sigma_{z,2}^2}}
+$$
+
+has spread (§16) 1 if the errors are right. $s$ is multiplied by the spread and the split repeated until it changes by
+less than 1% (at most 5 times). With a track scorer (§6.2), its $p$ and $k$ are applied first, so each scorer needs its own
+calibration. Fewer than 200 usable splits are refused.
+
+**By gradient.** `calibration_losses` gives the same three numbers a loss each: $\ell$ (§15.2) of the $d_0$ at the shifted
+beam line, for $\boldsymbol{\delta}$ only, and $\ell$ of $z_1 - z_2$, for $s$ only. The two values of $s$ agree for Gaussian pulls;
+far pulls raise the loss's more than the median's (10% of them 5 times wider: 1.23 against 1.10).
+
+**Limits.** The split cannot see what all tracks of an event share (a common $z$ shift, field distortions), and one
+factor cannot mend errors that are wrong by different factors for different tracks. On toy events $s$ comes out 3–4% too
+small, since each fit drops its least compatible tracks. The cut $\lvert d_0\rvert < 1$ cm is applied before the
+calibration: a beam off by several mm belongs in `beam_position`, with new tracks. The SV cuts (§12) were tuned with the
+errors $\times$ 2.5; smaller errors let more fake SVs through.
+
+**Differs from ACTS:** ACTS's vertexing has no such step.
+
+**Sources** — Code: [calibration.py:Calibration](../train/downstream/vertexing/calibration.py#L21),
+[calibration.py:fit_beam](../train/downstream/vertexing/calibration.py#L94),
+[calibration.py:split_pulls](../train/downstream/vertexing/calibration.py#L134),
+[calibration.py:calibrate](../train/downstream/vertexing/calibration.py#L167),
+[calibration.py:calibration_losses](../train/downstream/vertexing/calibration.py#L206).
+ACTS: none. Maths: M-estimator and its sandwich covariance [13].
+
+### 6.2 Track scorer (`scorer`, off by default)
+
+A network gives each track two numbers from all that is known of it before the vertex search: the score
+$p \in (0, 1)$ for coming from a primary vertex, and a factor $k$ on its $z_0$ error. The analytic fit still gives the
+vertex.
+
+$$
+p = \operatorname{sigmoid}(a),\qquad
+k = \exp\!\Big(\Lambda\tanh\frac{b}{\Lambda}\Big),\ \Lambda = \ln 10\ (\texttt{k\_limit}),\qquad
+C \leftarrow DCD,\ D = \operatorname{diag}(1, k, 1, 1, 1),
+$$
+
+with $(a, b)$ the network's outputs, so $0.1 < k < 10$. Every track starts at $p = 0.95$ (`p_start`), $k = 1$.
+
+| `kind` | inputs per track | network | gives |
+|---|---|---|---|
+| `small` | $P(\text{empty})$, $P(\text{real})$, $q/(p_T + 1)$, $\theta$, $\sin\phi$, $\cos\phi$, $\lvert d_0\rvert$ | one hidden layer of 32, each track on its own | $p$ ($k = 1$) |
+| `attention` | $P(\text{real})$, $q/(p_T + 1)$, $\theta$, $\sin\phi$, $\cos\phi$, $d_0$, $z_0 - z_\text{ref}$, $\ln\sigma_{d_0}$, $\ln\sigma_{z_0}$, hits / 50, silicon hits / 5, refit failed, no hit count; optionally the backbone's features | 2 self-attention layers over the event's tracks, width 128, 4 heads | $p$, $k$ |
+
+$z_\text{ref}$ is the density seed of all tracks (§10 step 1), or their weighted mean $z_0$ without one. The backbone's
+features of a track are the mean over the backbone's layers and then over the track's hits. The network runs in
+float32, the fit in float64.
+
+**Where $p$ acts:** in the density seed, in a track's membership of a primary vertex, and on its weight in that vertex's fit
+(§10). It does not act on SVs: a decay product with a low $p$ keeps its full weight there. $k$ changes the covariance
+itself, so it acts everywhere.
+
+**Differs from ACTS:** ACTS has no learned track weights.
+
+**Sources** — Code: [trackscorer.py:TrackScorer](../train/downstream/vertexing/trackscorer.py#L11),
+[hybridvertexhead.py:HybridVertexHead.apply_scorer](../train/downstream/vertexing/hybridvertexhead.py#L177),
+[headinputs.py:pool_features](../train/downstream/vertexing/headinputs.py#L11).
 ACTS: none. Maths: —.
 
 ## 7. Helix geometry for vertexing
@@ -362,32 +458,33 @@ Maths: [2], [6].
 ## 8. Kalman vertex update
 
 The vertex position from a prior and the linearised tracks, each with a weight $\omega_i$ (fit weight $\times$ track
-weight $w_i$). With
+weight $w_i$, for primary vertices $\times$ the score $p_i$ of §6.2). With
 
 $$
 W_i = (B_i^T G_i B_i)^{-1},\qquad G_i^B = G_i - G_i B_i W_i B_i^T G_i,
 $$
 
-the prior $(\mathbf{x}_p, \sigma_p^2 I)$ ($\sigma_p^2$ = `initial_variance` = 1 cm², ACTS's $10^2$ mm²):
+the prior $(\mathbf{x}_p, C_p)$ ($C_p = \sigma_p^2I$, $\sigma_p^2$ = `initial_variance` = 1 cm², ACTS's $10^2$ mm²; the
+beam spot has its own width per axis, §10):
 
 $$
-C_v^{-1} = \sigma_p^{-2}I + \sum_i\omega_i A_i^T G_i^B A_i,\qquad
-\hat{\mathbf{x}} = C_v\Big(\sigma_p^{-2}\mathbf{x}_p + \sum_i\omega_i A_i^T G_i^B(\mathbf{q}_i - \mathbf{c}_{0,i})\Big).
+C_v^{-1} = C_p^{-1} + \sum_i\omega_i A_i^T G_i^B A_i,\qquad
+\hat{\mathbf{x}} = C_v\Big(C_p^{-1}\mathbf{x}_p + \sum_i\omega_i A_i^T G_i^B(\mathbf{q}_i - \mathbf{c}_{0,i})\Big).
 $$
 
 This is the one-track-at-a-time Kalman update written as one sum (same result). Residual
 $\mathbf{r}_i = \mathbf{q}_i - \mathbf{c}_{0,i} - A_i\hat{\mathbf{x}}$, and
 
 $$
-\chi^2 = \frac{\lvert\hat{\mathbf{x}} - \mathbf{x}_p\rvert^2}{\sigma_p^2} + \sum_i\omega_i\,\mathbf{r}_i^T G_i^B\mathbf{r}_i,\qquad
+\chi^2 = (\hat{\mathbf{x}} - \mathbf{x}_p)^TC_p^{-1}(\hat{\mathbf{x}} - \mathbf{x}_p) + \sum_i\omega_i\,\mathbf{r}_i^T G_i^B\mathbf{r}_i,\qquad
 \text{ndf} = 2\sum_i\omega_i - 3 .
 $$
 
 Each track's momentum refitted to the vertex: $\tilde{\boldsymbol{\pi}}_i = W_i B_i^T G_i\,\mathbf{r}_i$ (used for SV
 momenta, §12).
 
-**Sources** — Code: [vertexfit.py:VertexFit._kalman](../train/downstream/vertexing/vertexfit.py#L144),
-[secondaryvertex.py:SecondaryVertices._vertex_momentum](../train/downstream/vertexing/secondaryvertex.py#L190).
+**Sources** — Code: [vertexfit.py:VertexFit._kalman](../train/downstream/vertexing/vertexfit.py#L149),
+[secondaryvertex.py:SecondaryVertices._vertex_momentum](../train/downstream/vertexing/secondaryvertex.py#L198).
 ACTS: [KalmanVertexUpdater.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/src/Vertexing/KalmanVertexUpdater.cpp),
 [KalmanVertexUpdater.hpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/include/Acts/Vertexing/KalmanVertexUpdater.hpp).
 Maths: [4], [5], [6].
@@ -413,15 +510,15 @@ each iteration, with temperature $T$:
    \omega_{iv} = \frac{f_{iv}\,e^{-\chi^2_{iv}/2T}}{e^{-\chi^2_c/2T} + \sum_{v'}f_{iv'}\,e^{-\chi^2_{iv'}/2T}} ;
    $$
    $\omega \le 0.001$ (`fit_min_weight`) is set to 0.
-4. Kalman update (§8) of every vertex with weights $\omega_{iv}w_i$.
+4. Kalman update (§8) of every vertex with weights $\omega_{iv}w_i$ (primary vertices: $\omega_{iv}w_ip_i$).
 
 Temperatures: one, $T = 1$ (as ACTS's example algorithm). The fit stops after the last temperature once every vertex's
 shift satisfies $\Delta\mathbf{x}^T C_v^{-1}\Delta\mathbf{x} \le 0.01$ (`max_relative_shift`), or after 30 iterations.
 With `shared=False` (SV seeds) the sum in the denominator has only the vertex's own term.
 
-**Sources** — Code: [vertexfit.py:VertexFit.fit](../train/downstream/vertexing/vertexfit.py#L162),
-[vertexfit.py:VertexFit.compatibility](../train/downstream/vertexing/vertexfit.py#L128),
-[vertexfit.py:VertexFit._relinearise](../train/downstream/vertexing/vertexfit.py#L135),
+**Sources** — Code: [vertexfit.py:VertexFit.fit](../train/downstream/vertexing/vertexfit.py#L199),
+[vertexfit.py:VertexFit.compatibility](../train/downstream/vertexing/vertexfit.py#L133),
+[vertexfit.py:VertexFit._relinearise](../train/downstream/vertexing/vertexfit.py#L140),
 [vertexfit.py:VertexFit.new_vertices](../train/downstream/vertexing/vertexfit.py#L85).
 ACTS: [AdaptiveMultiVertexFitter.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/src/Vertexing/AdaptiveMultiVertexFitter.cpp),
 [AdaptiveMultiVertexFitter.hpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/include/Acts/Vertexing/AdaptiveMultiVertexFitter.hpp),
@@ -448,17 +545,21 @@ $$
 
 used only if $d_0^2/c_{dd} \le 3.5^2$ and only inside its window $c_0 + c_1z + c_2z^2 \ge -2\cdot12^2$. The density
 $\sum_i\rho_i(z)$ is evaluated at each track's $z_0$ and after each of two Newton steps on its logarithm,
-$z \leftarrow z + \rho\rho'/(\rho'^2 - \rho\rho'')$; the highest value wins (first in track order on ties). The seed
-is $(b_x, b_y, z)$, which is also the vertex prior.
+$z \leftarrow z + \rho\rho'/(\rho'^2 - \rho\rho'')$; the highest value wins (first in track order on ties). With a track
+scorer (§6.2) $w_i$ is $w_ip_i$ here. The seed is $(b_x, b_y, z)$, which is also the vertex prior.
+
+**Beam spot** (`beam_spot`, off by default). The prior of every primary vertex is then the beam spot instead: centre
+$(b_x, b_y, z_b)$, widths $\sigma_{xy}$ in $x$ and $y$ and $\sigma_{z,b}$ in $z$ (`beam_spot_sigma_xy` 0.01 cm,
+`beam_spot_z` 0, `beam_spot_sigma_z` 10 cm). It needs a beam whose position and width are known.
 
 **2. Preselection** (membership $f_i$, soft, over all input tracks):
 
 $$
 f_i = S_\text{below}\big(\lvert z_{0,i} - z_\text{seed}\rvert;\ 0.1\ \text{cm}\big)\cdot
-S_\text{below}\Big(\sqrt{(d_0'/\sigma_{d_0'})^2 + (z_0'/\sigma_{z_0'})^2};\ 5\Big),
+S_\text{below}\Big(\sqrt{(d_0'/\sigma_{d_0'})^2 + (z_0'/\sigma_{z_0'})^2};\ 5\Big)\cdot p_i,
 $$
 
-with $d_0', z_0'$ and their errors from the perigee at the seed (§7). A track is linked if $f_i > 0.5$. If no track is
+with $d_0', z_0'$ and their errors from the perigee at the seed (§7) and $p_i = 1$ without a track scorer. A track is linked if $f_i > 0.5$. If no track is
 linked, the seed moves to the nearest unused track's $z_0$ (the prior stays); if still none, the search stops.
 
 **3. Fit** the new vertex together with every kept vertex it shares linked tracks with (§9).
@@ -478,17 +579,33 @@ The **PV** is the first vertex kept. All kept vertices are output (`primary_vert
 
 **PV fallback.** Events where no vertex is kept are searched again with a looser preselection, step by step
 (`fallback_preselection`: (z interval, significance) = (0.3 cm, 7), then (1 cm, 10)); vertices are still kept by the
-rules of step 4. `vertex_fallback_step` records the step (0: as ACTS, −1: none). Off with `hard_cuts` or
-`pv_fallback=False`.
+rules of step 4. Off with `hard_cuts` or `pv_fallback=False`. With a track scorer these events are first searched again
+without $p$ at the usual preselection, and the looser ones are without $p$ too: scores alone never lose a vertex that
+the tracks give. `vertex_fallback_step` records the search that found the PV (0: the first, −1: none).
 
-**Differs from ACTS:** soft membership cuts (§11); a per-track weight $w$ (§6) in the density and the fit; the PV
-fallback with relaxed preselection (ACTS returns no vertex); a cap of `max_vertices`; lengths in cm. There is no
+**Average fallback** (`average_fallback`; on in the sPHENIX detector file). An event with tracks and still no vertex,
+also one with a single track, gets the average of its tracks on the beam line, after the SV search (it is too poor a PV
+to measure SVs from). With $a_i = w_ip_i/\sigma_{z_0,i}^2$ and shares $h_i = a_i/\sum_ja_j$:
+
+$$
+\bar z = \sum_ih_iz_{0,i},\qquad
+\sigma_{\bar z}^2 = \sum_ih_i^2\sigma_{z_0,i}^2\cdot\max\Big(1,\ \frac{\chi^2}{n - 1}\Big),\qquad
+\chi^2 = \sum_i\frac{w_ip_i}{\max_j w_jp_j}\,\frac{(z_{0,i} - \bar z)^2}{\sigma_{z_0,i}^2} .
+$$
+
+Tracks that disagree thus state a large error. $x$ and $y$ are not measured (variance `initial_variance`).
+`vertex_from_average` marks these events.
+
+**Differs from ACTS:** soft membership cuts (§11); per-track weights $w$ (§6) and $p$ (§6.2) in the density and the fit;
+the fallbacks (ACTS returns no vertex); a cap of `max_vertices`; lengths in cm. Without `beam_spot` there is no
 beam-spot constraint, as in ACTS's shipped AMVF: the prior is the seed with 1 cm² in each coordinate.
 
 **Sources** — Code: [primaryvertex.py:_density_seed](../train/downstream/vertexing/primaryvertex.py#L15),
-[primaryvertex.py:PrimaryVertices._links](../train/downstream/vertexing/primaryvertex.py#L145),
-[primaryvertex.py:PrimaryVertices._amvf](../train/downstream/vertexing/primaryvertex.py#L157),
-[primaryvertex.py:PrimaryVertices.forward](../train/downstream/vertexing/primaryvertex.py#L115) (fallback), [hybridvertexhead.py:HybridVertexHead._primary_outputs](../train/downstream/vertexing/hybridvertexhead.py#L187) (PV).
+[primaryvertex.py:PrimaryVertices._links](../train/downstream/vertexing/primaryvertex.py#L214),
+[primaryvertex.py:PrimaryVertices._amvf](../train/downstream/vertexing/primaryvertex.py#L226),
+[primaryvertex.py:PrimaryVertices.forward](../train/downstream/vertexing/primaryvertex.py#L146) (fallback),
+[primaryvertex.py:PrimaryVertices._seed_and_prior](../train/downstream/vertexing/primaryvertex.py#L124) (beam spot),
+[primaryvertex.py:PrimaryVertices.average_vertices](../train/downstream/vertexing/primaryvertex.py#L189), [hybridvertexhead.py:HybridVertexHead._primary_outputs](../train/downstream/vertexing/hybridvertexhead.py#L249) (PV).
 ACTS: [AdaptiveMultiVertexFinder.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/src/Vertexing/AdaptiveMultiVertexFinder.cpp)
 (`doSeeding`, `canRecoverFromNoCompatibleTracks`, `keepNewVertex`, `isMergedVertex`),
 [AdaptiveMultiVertexFinder.hpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/include/Acts/Vertexing/AdaptiveMultiVertexFinder.hpp),
@@ -550,7 +667,7 @@ $$
 
 and the seed is the midpoint of those two points. A seed passes if $\lvert\mathbf{x}_\perp\rvert < 40$ cm,
 $\lvert z_1 - z_2\rvert < 1$ cm, DCA $< 0.5$ cm and its distance from the PV $> 0.2$ cm (all soft). The 32
-(`sv_max_seeds`) passing seeds with the smallest DCA are fitted.
+(`sv_max_seeds`) passing seeds with the smallest DCA are fitted, also when that is fewer than the SVs kept (`max_sv_per_event`).
 
 **3. Fit.** Each seed is fitted on its own (§9 with `shared=False`, guarded 3D impact) with its pair and the
 candidates of $\chi^2 \le 9$ at the seed (soft).
@@ -573,10 +690,10 @@ with the refitted momenta $\tilde{\boldsymbol{\pi}}_i$ of §8; plus the seed's p
 **Differs from sPHENIX/ACTS:** soft candidate and seed cuts; the TPC-only displacement test by $\chi^2_\text{PV}$; helix
 (not straight-line) intersections, tangents and 3D impact; the ACTS vertex fit (§9) for every seed.
 
-**Sources** — Code: [secondaryvertex.py:SecondaryVertices.forward](../train/downstream/vertexing/secondaryvertex.py#L101),
-[secondaryvertex.py:SecondaryVertices._sv_seeds](../train/downstream/vertexing/secondaryvertex.py#L59),
-[secondaryvertex.py:SecondaryVertices.outputs](../train/downstream/vertexing/secondaryvertex.py#L168),
-[secondaryvertex.py:SecondaryVertices._vertex_momentum](../train/downstream/vertexing/secondaryvertex.py#L190).
+**Sources** — Code: [secondaryvertex.py:SecondaryVertices.forward](../train/downstream/vertexing/secondaryvertex.py#L104),
+[secondaryvertex.py:SecondaryVertices._sv_seeds](../train/downstream/vertexing/secondaryvertex.py#L62),
+[secondaryvertex.py:SecondaryVertices.outputs](../train/downstream/vertexing/secondaryvertex.py#L176),
+[secondaryvertex.py:SecondaryVertices._vertex_momentum](../train/downstream/vertexing/secondaryvertex.py#L198).
 sPHENIX: [SecondaryVertexFinder.cc](https://github.com/sPHENIX-Collaboration/coresoftware/blob/master/offline/packages/trackreco/SecondaryVertexFinder.cc),
 [SecondaryVertexFinder.h](https://github.com/sPHENIX-Collaboration/coresoftware/blob/master/offline/packages/trackreco/SecondaryVertexFinder.h)
 (master branch; not pinned). ACTS: as §9.
@@ -591,7 +708,7 @@ selection is unchanged. Off with `refit_pv=False`.
 
 **Differs from ACTS / sPHENIX:** neither refits the PV with the SVs; this step is ours.
 
-**Sources** — Code: [hybridvertexhead.py:HybridVertexHead._find_secondary](../train/downstream/vertexing/hybridvertexhead.py#L170).
+**Sources** — Code: [hybridvertexhead.py:HybridVertexHead._find_secondary](../train/downstream/vertexing/hybridvertexhead.py#L217).
 ACTS: [AdaptiveMultiVertexFitter.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/src/Vertexing/AdaptiveMultiVertexFitter.cpp)
 (the multi-vertex fit reused). Maths: [1].
 
@@ -600,19 +717,19 @@ ACTS: [AdaptiveMultiVertexFitter.cpp](https://github.com/acts-project/acts/blob/
 The check against ACTS runs ACTS's own `AdaptiveMultiVertexFinderAlgorithm` (Gaussian seeder, as shipped) on the same
 perigee tracks (mm) and compares its first vertex with HybridVertexHead's PV; `hard_cuts=True` is the like-for-like setting.
 
-**Sources** — Code: [acts_vertexing.py:main](../scripts/acts/acts_vertexing.py#L22),
-[compare_vertexing.py:main](../scripts/acts/compare_vertexing.py#L281).
+**Sources** — Code: [acts_vertexing.py:main](../scripts/acts/acts_vertexing.py#L23),
+[compare_vertexing.py:main](../scripts/acts/compare_vertexing.py#L263).
 ACTS: [AdaptiveMultiVertexFinderAlgorithm.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Examples/Algorithms/Vertexing/src/AdaptiveMultiVertexFinderAlgorithm.cpp).
 Maths: [12].
 
 ## 15. Training losses
 
-The two heads that are trained ([vertex_reconstruction_trainer.py](../train/downstream/vertex_reconstruction_trainer.py),
-`train_vertex_reconstruction.py`), each on the frozen backbone, with its own optimiser (AdamW, weight decay $10^{-4}$,
-gradient norm clipped to 1) and log. Training and validation call the same function
-([vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L563)); what
-differs is stated per head. Lengths are in cm, $B$ is the number of events of the batch, a batch holds `--train_batch_size`
-(32) training events and 1 validation event (`valid_batch_size = 1`).
+What is trained, on the frozen backbone: the pure head by `train_vertex_reconstruction.py`
+([vertex_reconstruction_trainer.py](../train/downstream/vertex_reconstruction_trainer.py)), the hybrid's track scorer
+(§6.2) by [`train_track_scorer.py`](../train/downstream/train_track_scorer.py) on exported tracks. Both use AdamW
+(weight decay $10^{-4}$, gradient norm clipped to 1). Lengths are in cm, $B$ is the number of events of a batch. The pure
+head trains on batches of `--train_batch_size` (32) events and validates on batches of 1 (`valid_batch_size = 1`), with the same function
+([vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L544)) for both.
 
 ### 15.1 Pure head (`PureVertexHead`)
 
@@ -628,12 +745,12 @@ With `position_mode='vote'` each hit $i$ also outputs a vote $\mathbf{v}_i$ (cm)
 
 **Sources** — Code: [purevertexhead.py:PureVertexHead](../train/downstream/vertexing/purevertexhead.py#L16),
 [loss.py:compute_vertex_set_loss](../train/downstream/loss.py#L905),
-[vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L563).
+[vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L544).
 
 #### 15.1.1 Truth targets
 
 Per event, from the per-hit truth ([downstream_util.py:get_vertex_label](../train/downstream/downstream_util.py#L84),
-called by [vertex_reconstruction_trainer.py:_truth_labels](../train/downstream/vertex_reconstruction_trainer.py#L531)):
+called by [vertex_reconstruction_trainer.py:_truth_labels](../train/downstream/vertex_reconstruction_trainer.py#L511)):
 
 1. A hit counts if it is real and its particle's production vertex $(x, y)$ lies within `truth_radius` (CLI
    `--truth_radius`, default 1.0 cm) of the beam line $\mathbf{b}$.
@@ -683,7 +800,7 @@ units of $s_c$ and is computed in float32. The cost is evaluated on the detached
 
 **Sources** — Code: [loss.py:VertexHungarianMatcher](../train/downstream/loss.py#L867),
 [loss.py:batch_dice_loss](../train/downstream/loss.py#L74), [loss.py:batch_focal_loss](../train/downstream/loss.py#L138),
-[vertex_reconstruction_trainer.py:train](../train/downstream/vertex_reconstruction_trainer.py#L623) (matcher built).
+[vertex_reconstruction_trainer.py:train](../train/downstream/vertex_reconstruction_trainer.py#L585) (matcher built).
 
 #### 15.1.3 Terms with the matching
 
@@ -836,14 +953,14 @@ own matching.
   training set's).
 * The training log has no per-term columns.
 
-**Sources** — Code: [vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L563),
-[vertex_reconstruction_trainer.py:PURE_LOSS_WEIGHTS](../train/downstream/vertex_reconstruction_trainer.py#L471),
-[vertex_reconstruction_trainer.py:downstream_end_to_end_one_epoch](../train/downstream/vertex_reconstruction_trainer.py#L839),
-[vertex_reconstruction_trainer.py:validate_end_to_end_one_epoch](../train/downstream/vertex_reconstruction_trainer.py#L873).
+**Sources** — Code: [vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L544),
+[vertex_reconstruction_trainer.py:PURE_LOSS_WEIGHTS](../train/downstream/vertex_reconstruction_trainer.py#L474),
+[vertex_reconstruction_trainer.py:downstream_end_to_end_one_epoch](../train/downstream/vertex_reconstruction_trainer.py#L763),
+[vertex_reconstruction_trainer.py:validate_end_to_end_one_epoch](../train/downstream/vertex_reconstruction_trainer.py#L787).
 
 #### 15.1.13 Logged metrics that are not losses
 
-**Reported PV** ([purevertexhead.py:pure_outputs](../train/downstream/vertexing/purevertexhead.py#L190)): a slot is a
+**Reported PV** ([purevertexhead.py:pure_outputs](../train/downstream/vertexing/purevertexhead.py#L191)): a slot is a
 vertex if $p_k \ge$ `real_threshold` (0.5, `pure_vertex_real_threshold`). The vertex slots are ordered by
 $p_k\sum_{i\,\in\,\text{real}}q_{ki}$, largest first; the first `max_vertices` (10) are kept and the first is the PV
 (`vertex_estimate`, position $\boldsymbol{\mu}_k$, covariance $\operatorname{diag}(e^{\boldsymbol{\ell}_k})$). The event has
@@ -854,71 +971,127 @@ $\mathbf{x}_0$ the truth PV of §15.1.1. `Train_PV_median_cm` / `Val_PV_median_c
 epoch (training: from the training-mode forward pass; validation: of the validation events). `Val_PV_rate` is the number of
 validation residuals divided by the number of validation events (an event without a PV or without a valid truth is not
 in it). The best-PV checkpoint is the epoch with the lowest `Val_PV_median_cm`
-among those with `Val_PV_rate` of at least `min_pv_rate` (`--min_pv_rate`, default 0.9; hybrid `--hybrid_min_pv_rate`,
-default 0.85).
+among those with `Val_PV_rate` of at least `min_pv_rate` (`--min_pv_rate`, default 0.9).
 
-**Sources** — Code: [vertex_reconstruction_trainer.py:train](../train/downstream/vertex_reconstruction_trainer.py#L623),
-[vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L563).
+**Sources** — Code: [vertex_reconstruction_trainer.py:train](../train/downstream/vertex_reconstruction_trainer.py#L585),
+[vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L544).
 
-### 15.2 Hybrid head (`HybridVertexHead`)
+### 15.2 Track scorer of the hybrid head (`TrackScorer`)
 
-**Trainable parameters.** With `learn_weights` (set by the trainer, `vertex_learn_weights = True`) the head's learnable
-parts are `LearnedWeights` ([trackweights.py:LearnedWeights](../train/downstream/vertexing/trackweights.py#L10), held by `TrackBuilder`), the vertex
-fit itself has none:
+Trained are the scorer's weights only. The backbone, the track finder and ACTS run once: `export_vertex_tracks.py` stores the
+vertex fit's tracks (§6), their truth and the backbone's features per track, and training reads those.
 
-* `track_weight_network`: $6 \to 32 \to 1$ (`weight_hidden_dim`) MLP with GELU and a softplus output, inputs $(p_\text{empty},
-  p_\text{real}, q/(p_T + 1), \theta, \sin\phi, \cos\phi)$ of the track; its output multiplies the track weight; the last
-  layer starts at zero, with a bias such that the weight is 1,
-* `pt_threshold` (starts at `noise_pt_threshold`, 0.25 GeV) and `beam_radius` (starts at `valid_radius`, 1 cm): the
-  usability cuts, forward as hard cuts (straight-through: sigmoid gradients backward),
-* `log_gate_width_pt`, `log_gate_width_r` (start at $\ln0.05$ GeV, $\ln0.2$ cm): the widths of those sigmoids,
-* `log_kalman_fallback_scale`: the log of the covariance scale (starts at $\ln100$) of tracks the ACTS Kalman refit
-  failed on.
+**Truth of a track:** the particle that owns more than half of its hits, if one does. Its label is $y_i = 1$ if that
+particle comes from a primary vertex of §15.1.1, else 0; $\mathbf{o}_i$ is where it was produced. Tracks without such a particle
+have no label.
 
-The track head and the backbone are frozen and evaluated without gradient; the head runs in eval mode.
-
-**Loss.** On the head's PV (`vertex_estimate`, the first vertex the AMVF keeps, §10, refitted with the SVs, §13) against
-the truth PV $\mathbf{x}_0$ (§15.1.1). No matching. Events with a PV (`fit_is_valid`) and a valid truth (`vertex_valid`)
-contribute; $\mathcal{E}$ is their set in the batch:
+**Error likelihood** $\ell$, of a residual $r$ with stated error $\sigma$: a Student-t with $\nu = 4$ (`--dof`), whose
+heavy tails keep wrong tracks from inflating the errors:
 
 $$
-L_\text{l1} = \frac{1}{3\lvert\mathcal{E}\rvert}\sum_{b\in\mathcal{E}}\sum_{c=1}^{3}\lvert\hat{x}_{b,c} - x_{0,b,c}\rvert .
+\ell(r, \sigma) = \ln(c_\nu\sigma) + \frac{\nu + 1}{2}\ln\!\Big(1 + \frac{r^2}{\nu c_\nu^2\sigma^2}\Big) + \text{const},\qquad
+\Big\langle\frac{(\nu + 1)x^2}{\nu c_\nu^2 + x^2}\Big\rangle_{x\sim N(0, 1)} = 1 .
 $$
 
-Mean of the absolute residual over events and coordinates (`F.l1_loss`, mean), cm, no per-axis scaling; weight 1 (no
-setting); no auxiliary terms. With $\lvert\mathcal{E}\rvert = 0$ the loss is a constant 0 without gradient and the batch
-is left out of the epoch means. Learning rates: `--hybrid_max_lr`, `--hybrid_min_lr` (default: `--max_lr`, `--min_lr`).
+The width $c_\nu$ ($c_4 = 0.83$) makes $\ell$ lowest at the true $\sigma$ for Gaussian residuals; the plain Student-t
+($c = 1$) would state errors 17% too small.
 
-* **Training**: $L_\text{l1}$ of the batch (`loss.backward()` when it has a gradient); `Train_Loss` is the mean over the
-  batches with at least one event in $\mathcal{E}$.
-* **Validation**: `Val_Loss` is the mean over the validation events with a true PV of the event's $L_\text{l1}$, with
-  the penalty $c_\text{miss}$ = `vertex_train_missed_pv_penalty_cm` (`--missed_pv_penalty_cm`, default 1.8 cm) for an
-  event without a fitted PV. The logged term column `loss_l1` is the mean of $L_\text{l1}$ over the batches (1 event)
-  with an event in $\mathcal{E}$, without the penalty. The PV residual median / rate of §15.1.13 are computed the
-  same way ($\lVert\hat{\mathbf{x}} - \mathbf{x}_0\rVert$ over $\mathcal{E}$).
+**Losses**, weight 1 each (`--pv_label_weight`, `--track_z_weight`, `--vertex_z_weight`):
 
-**Sources** — Code: [loss.py:vertex_reg_loss](../train/downstream/loss.py#L803),
-[vertex_reconstruction_trainer.py:_batch_losses](../train/downstream/vertex_reconstruction_trainer.py#L563),
-[trackweights.py:LearnedWeights](../train/downstream/vertexing/trackweights.py#L10),
-[hybridvertexhead.py:HybridVertexHead.forward](../train/downstream/vertexing/hybridvertexhead.py#L117).
+$$
+L = \underbrace{\big\langle\mathrm{BCE}(p_i, y_i)\big\rangle_i}_{\texttt{pv\_label}}
++ \underbrace{\big\langle\ell(z_i(\mathbf{o}_i) - o_{i,z},\ \sigma_{z,i})\big\rangle_i}_{\texttt{track\_z}}
++ \underbrace{\big\langle\ell(\hat z_g - x_{g,z},\ \sigma_{\hat z,g})\big\rangle_g}_{\texttt{vertex\_z}} .
+$$
+
+* `pv_label`: over the tracks with a label.
+* `track_z`: over the tracks with a known origin; $z_i(\mathbf{o}_i)$ and its error (with $k$) from the perigee at the
+  origin (§7). It trains $k$. Not for `kind small`, which has none.
+* `vertex_z`: over the true primary vertices $g$ of the batch, each fitted once from its event's tracks without those of
+  the event's other true vertices. Because of the $\ln\sigma$, scores cannot shrink to 0 to hide from the fit: the stated
+  error would grow.
+
+A term with nothing to score is 0.
+
+**The single fit** of `vertex_z` ([vertexfit.py:VertexFit.fit_once](../train/downstream/vertexing/vertexfit.py#L180)): the seed and
+memberships of §10, then the annealed fit of §9 for one vertex on its own, at least two passes, each linearised at the last
+one's position. Gradients flow through the weights and the covariance, not through the seed or the
+linearisation points. The search itself (keep, delete, repeat) has no gradient and is used only for validation and scoring.
+
+**Variation.** Each training event is changed at random, so that the scorer tolerates a somewhat different detector
+([variation.py:vary_tracks](../train/downstream/vertexing/variation.py#L64)): errors $\times f$, $f \in [1, 1.5]$, with $d_0$ and
+$z_0$ smeared to match, by $\sqrt{f^2 - 1}$ of their true errors, 0.71 of the stated ones (`--vary_true_error_ratio`; measured on
+simulation at `track_error_scale` 2.5); the stated errors alone up to 10% too large or small; the event moved by up to 0.02 cm in $x$ and
+$y$ under a fixed beam line; 10% of the tracks dropped. The backbone's features are not varied.
+
+**Schedule and selection.** Batches of 256 events; learning rate warmed up over 3 epochs to $10^{-3}$, then a cosine to
+$10^{-5}$ over 60 epochs. After every epoch $S$ (§16) of the first 2,000 validation events, through the full finder,
+decides the best epoch; 15 epochs without a better one start a 20-epoch anneal, then training stops. No validation event is
+varied or trained on.
+
+**Sources** — Code: [trackloss.py:track_losses](../train/downstream/vertexing/trackloss.py#L68),
+[trackloss.py:error_nll](../train/downstream/vertexing/trackloss.py#L34),
+[trackloss.py:true_vertex_residuals](../train/downstream/vertexing/trackloss.py#L51),
+[primaryvertex.py:PrimaryVertices.single_vertex](../train/downstream/vertexing/primaryvertex.py#L133),
+[trackexport.py:track_truth](../train/downstream/vertexing/trackexport.py#L32),
+[train_track_scorer.py:train_epoch](../train/downstream/train_track_scorer.py#L123).
 
 ### 15.3 Comparison
 
-| | pure | hybrid |
+| | pure | hybrid's track scorer |
 |---|---|---|
-| trained | all of `PureVertexHead` | track weight network, soft gates, Kalman fallback scale |
-| supervised output | slot set: class, hit masks, positions, variances (and votes) | the PV position |
-| matching | Hungarian per event (cost of §15.1.2), each output | none (PV vs truth PV) |
-| terms | 7: `loss_matched_ce`, `loss_unmatched_ce`, `loss_dice`, `loss_focal`, `loss_position`, `loss_position_l1`, `loss_vote` | 1: `loss_l1` |
-| weights | 0.5, 0.1, 1, 30, 1, 1, 1 | 1 |
-| units | mixed: nats, soft-Dice / focal (dimensionless), position terms in cm and cm² / dimensionless (NLL), L1 in cm | cm |
-| normalisation | sums over matched / unmatched slots divided by $B$; focal mean over hits; `loss_vote` mean over voting hits | mean over contributing events and 3 coordinates |
-| events that contribute | all (an event without truth vertex adds unmatched terms) | those with a PV and a valid truth |
-| auxiliary outputs | yes, in training (not `loss_vote`) | no |
-| `Train_Loss` | mean over batches of the sum over final + auxiliary outputs | mean over batches with a contributing event |
-| `Val_Loss` | mean over events of the final output's weighted sum | mean over batches with a contributing event of $L_\text{l1}$ |
-| logged terms | validation means, unweighted | `loss_l1` (validation) |
-| stochastic parts | none in the loss; stop-gradient on the $\beta$ weight | straight-through gates |
+| trained | all of `PureVertexHead` | `TrackScorer`; the vertex fit has no parameters |
+| input | the backbone's features of every hit | the fit's tracks, optionally the backbone's features per track |
+| supervised | slot set: class, hit masks, positions, variances (and votes) | each track's label and $z$ error, each true vertex's $z$ and its error |
+| matching | Hungarian per event (cost of §15.1.2), each output | none (tracks by their particle) |
+| terms | 7, weights 0.5, 0.1, 1, 30, 1, 1, 1 | 3, weight 1 each |
+| normalisation | sums over matched / unmatched slots divided by $B$; focal mean over hits; `loss_vote` mean over voting hits | means over tracks, tracks and true vertices of the batch |
+| events that contribute | all (an event without truth vertex adds unmatched terms) | all with a labelled track or a true vertex |
+| best epoch by | validation loss; also the PV median | $S$ |
+
+## 16. How a head is judged
+
+From the reconstructed PV $\hat z$ and the true one $z$ of each event
+([scores.py](../train/downstream/vertexing/scores.py)); only $z$ counts, the beam gives $x$ and $y$.
+
+**Main score.** The share of the $n$ events with a true PV whose PV is close enough. A missed PV counts as a failure, so
+finding fewer, easier vertices cannot raise it:
+
+$$
+S = \frac1n\sum_e\mathbb{1}\big[\lvert\hat z_e - z_e\rvert < 0.25\ \text{cm}\big],\qquad
+\sigma_S = \sqrt{S(1 - S)/n}.
+$$
+
+With the average fallback (§10), $S$ is also given with those events counted as missed.
+
+**Two heads on the same events.** The error of $S_B - S_A$ is the standard deviation over 1,000 bootstrap draws of the events,
+the same draw for both heads. It is smaller than $\sigma_S$ suggests, since both fail on mostly the same events.
+
+**Pull spread.** For residuals $r$ with stated errors $\sigma$, $u = r/\sigma$:
+$1.4826\,\operatorname{median}\lvert u - \operatorname{median}u\rvert$: 1 for honest errors, below 1 for errors stated too
+large. Its own error is $1.166/\sqrt n$ of it.
+
+**SVs.** A reconstructed SV is real if it shares at least 2 tracks with a true SV, one per true SV; the others are fakes. A
+true SV is an origin at least 0.1 cm from the PV, shared by the tracks of 2 or more particles that come from no
+primary vertex.
+
+**Success checks** of a scorer B against the baseline A (`score_vertices.py compare`): $S_B \ge 80\%$;
+$S_B - S_A$ more than twice its error; at most 10% fewer real SVs than the untrained hybrid on the same events (`--untrained`);
+the pull spreads of the PV $z$ and the SV decay length between 0.8 and 1.2. Within one error of its limit a check says
+"can't tell"; the few SVs' pull spread fails only when more than twice its error outside.
+
+**From simulation to data.** Exports of the same events with altered hits (beam moved 0.1 cm, resolution
+$\times$ 1.5, 10% of the hits lost: [variation.py:alter_hits](../train/downstream/vertexing/variation.py#L28)) show whether
+a scorer survives those changes, before and after the self-calibration (§6.1): on none of them may $S$ be below the untrained
+hybrid's by more than twice the paired error. `score_vertices.py average` checks that and gives the mean difference, its
+error from the same events drawn in all sets. They do not show that it works on real data.
+
+**Sources** — Code: [scores.py:score](../train/downstream/vertexing/scores.py#L82),
+[scores.py:paired](../train/downstream/vertexing/scores.py#L116),
+[scores.py:pull_spread](../train/downstream/vertexing/scores.py#L122),
+[scores.py:match_svs](../train/downstream/vertexing/scores.py#L10),
+[scores.py:checks](../train/downstream/vertexing/scores.py#L158).
+ACTS: none. Maths: bootstrap [14].
 
 ## References
 
@@ -951,3 +1124,7 @@ published maths below and the algorithms' descriptions, and checked against ACTS
 12. X. Ai et al., *A Common Tracking Software Project*, Comput. Softw. Big Sci. 6 (2022) 8.
     [doi:10.1007/s41781-021-00078-8](https://doi.org/10.1007/s41781-021-00078-8),
     [arXiv:2106.13593](https://arxiv.org/abs/2106.13593)
+13. P. J. Huber, *The behavior of maximum likelihood estimates under nonstandard conditions*, Proc. Fifth Berkeley
+    Symp. Math. Statist. Prob. 1 (1967) 221.
+14. B. Efron, *Bootstrap methods: another look at the jackknife*, Ann. Statist. 7 (1979) 1.
+    [doi:10.1214/aos/1176344552](https://doi.org/10.1214/aos/1176344552)

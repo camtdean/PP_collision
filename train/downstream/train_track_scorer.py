@@ -17,7 +17,7 @@ import os
 import time
 
 import torch
-from score_vertices import check_detector, load_head, score_export
+from score_vertices import check_detector, load_head, score_export, vertex_settings
 from vertexing.scores import paired, pull_spread, score, summary
 from vertexing.trackexport import TrackExport, check_fingerprint, shared_events
 from vertexing.trackloss import track_losses
@@ -92,6 +92,8 @@ def make_parser():
     for name in LOSSES:
         add(f"--{name}_weight", type=float, default=1.0, help=f"weight of the {name} loss (trackloss.track_losses)")
     add("--no_variation", action="store_true", help="train on the events as they are")
+    add("--vary_true_error_ratio", type=float, default=0.71, help="variation: true / stated d0 and z0 errors of the exported "
+        "tracks, for the smearing (0.71: measured on simulation at track_error_scale 2.5)")
     add("--vary_resolution", type=float, default=1.5, help="variation: errors up to this times larger, the tracks smeared to match")
     add("--vary_misstatement", type=float, default=0.1, help="variation: stated errors wrong by up to this share")
     add("--vary_beam", type=float, default=0.02, help="variation: beam moved by up to this in x and y, cm")
@@ -128,8 +130,8 @@ def train_epoch(head, optimizer, export, args, epoch):
     for events in order.split(args.batch_size):
         _, inputs, features, truth = export.batch(events)
         if not args.no_variation:
-            inputs, truth = vary_tracks(inputs, truth, generator, export.fingerprint["settings"]["track_error_scale"],
-                                        args.vary_resolution, args.vary_misstatement, args.vary_beam, args.vary_drop)
+            inputs, truth = vary_tracks(inputs, truth, generator, args.vary_true_error_ratio, args.vary_resolution,
+                                        args.vary_misstatement, args.vary_beam, args.vary_drop)
         loss, terms = track_losses(head, head.apply_scorer(inputs, features), truth, weights, args.dof)
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -142,6 +144,12 @@ def train_epoch(head, optimizer, export, args, epoch):
     if skipped == len(totals):
         raise RuntimeError("no step of this epoch had a finite gradient")
     return dict(zip(("loss", *LOSSES, "pull_track_z"), torch.tensor(totals).nanmean(0).tolist(), strict=True)), skipped
+
+
+def save(checkpoint, path):
+    """torch.save that leaves the old file whole when interrupted."""
+    torch.save(checkpoint, path + ".part")
+    os.replace(path + ".part", path)
 
 
 def train(args):
@@ -203,15 +211,15 @@ def train(args):
                "seconds": time.time() - start}
         checkpoint = {"scorer": head.scorer.settings(), "state_dict": head.scorer.state_dict(),
                       "fingerprint": training.fingerprint, "head_settings": {"beam_spot": args.beam_spot},
+                      "vertex_settings": vertex_settings(args.detector),
                       "ranges": training.ranges + validation.ranges, "epoch": epoch, "val_score": s,
                       "best_score": best, "options": options}
         if better:
-            torch.save(checkpoint, paths["best"])
+            save(checkpoint, paths["best"])
         # the log first: an interruption in between leaves a row that the resumed epoch writes again
         with open(paths["log"], "a") as f:
             f.write("\t".join(f"{row[key]:.6g}" for key in LOG) + "\n")
-        torch.save({**checkpoint, "optimizer": optimizer.state_dict(), "schedule": schedule.state}, paths["last"] + ".part")
-        os.replace(paths["last"] + ".part", paths["last"])
+        save({**checkpoint, "optimizer": optimizer.state_dict(), "schedule": schedule.state}, paths["last"])
         difference, paired_error = paired(untrained, record, lambda r: score(r)[0], samples=200)
         print(f"epoch {epoch}: loss {row['loss']:.4f}, S {100 * s:.2f} +- {100 * error:.2f}% "
               f"({100 * difference:+.2f} +- {100 * paired_error:.2f} to no scorer), PV z pull {row['val_PV_z_pull']:.2f}, "

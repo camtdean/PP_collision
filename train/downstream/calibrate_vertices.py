@@ -37,6 +37,8 @@ def main(argv=None):
           f"beam line moved by x {x:+.4f} +- {x_error:.4f}, y {y:+.4f} +- {y_error:.4f} cm\n"
           f"error scale {scale:.3f} +- {info['error_scale_error']:.3f} (last change {100 * info['last_change']:+.1f}%)\n"
           f"wrote {args.out}")
+    if not info["settled"]:
+        print("WARNING: the error scale has not settled: it still changed in the last round")
 
 
 if __name__ == "__main__":

@@ -13,13 +13,15 @@ PER_JOB=${3:-10}
 
 TPCPP_STEP=prepare bash "$HERE/generate.sh" "$WORK"
 LOG=/tmp/$USER/tpcpp_$(date +%Y%m%d_%H%M%S).log
+# a value inside the quotes of arguments and environment below: HTCondor reads a doubled quote as one
+q() { printf '%s' "$1" | sed "s/'/''/g; s/\"/\"\"/g"; }
 mkdir -p "$WORK/condor" "$WORK/out" "/tmp/$USER"
 cat > "$WORK/condor/tpcpp.sub" <<EOF
 universe       = vanilla
 executable     = /bin/bash
 seed           = \$(Process) + ${SEED_BASE:-1}
-arguments      = "'$HERE/generate.sh' '$WORK' $PER_JOB '$WORK/out/spacepoints_\$(Process).root' \$INT(seed)"
-environment    = "TPCPP_STEP=run 'SL7_IMAGE=${SL7_IMAGE:-/cvmfs/sphenix.sdcc.bnl.gov/singularity/rhic_sl7.sif}'"
+arguments      = "'$(q "$HERE")/generate.sh' '$(q "$WORK")' $PER_JOB '$(q "$WORK")/out/spacepoints_\$(Process).root' \$INT(seed)"
+environment    = "TPCPP_STEP=run 'SL7_IMAGE=$(q "${SL7_IMAGE:-/cvmfs/sphenix.sdcc.bnl.gov/singularity/rhic_sl7.sif}")'"
 getenv         = false
 request_memory = ${REQUEST_MEMORY:-4GB}
 output         = $WORK/condor/\$(Process).out

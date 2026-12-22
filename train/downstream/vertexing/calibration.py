@@ -68,7 +68,7 @@ class Calibration(nn.Module):
         parameters, moved = tracks["track_parameters"], self(inputs)
         fitted = torch.isfinite(parameters[..., :5]).all(-1)
         known = fitted & inputs["input"] if "track_covariance" not in inputs else fitted & torch.isfinite(
-            inputs["track_covariance"]).all((-2, -1))
+            inputs["track_covariance"]).all((-2, -1)) & (inputs["track_covariance"].diagonal(dim1=-2, dim2=-1)[..., :2] > 0).all(-1)
         covariance = torch.where(known[..., None, None], inputs.get("track_covariance", inputs["covariance"]),
                                  torch.eye(5, dtype=torch.float64, device=known.device))
         own = torch.where(fitted.unsqueeze(-1), parameters[..., :5], inputs["perigee"])
@@ -91,7 +91,7 @@ class Calibration(nn.Module):
 # Measuring
 # ------------------------------------------------------------------------------------------------
 
-def fit_beam(batches, dof=4.0, iterations=20, min_tracks=200, max_error=0.02):
+def fit_beam(batches, dof=4.0, iterations=20, min_tracks=200, min_events=50, max_error=0.02):
     """
     The beam line's (x, y) (cm) from the tracks' beam line and its error: d0 = -x sin(phi) + y cos(phi) fitted to the
     input tracks, reweighted iterations times as Student-t residuals with dof degrees of freedom (far tracks count
@@ -99,7 +99,8 @@ def fit_beam(batches, dof=4.0, iterations=20, min_tracks=200, max_error=0.02):
 
     Args:
         batches: TrackBuilder's second dicts, an iterable.
-        min_tracks, max_error (cm): ValueError with fewer tracks, or an error in x or y above it.
+        min_tracks, min_events, max_error (cm): ValueError with fewer tracks or events with tracks (the errors come from
+            their scatter), or an error in x or y above it.
     """
     parts, n_events = [(torch.zeros(0, dtype=torch.long), *[torch.zeros(0, dtype=torch.float64)] * 4)], 0
     for inputs in batches:
@@ -110,6 +111,8 @@ def fit_beam(batches, dof=4.0, iterations=20, min_tracks=200, max_error=0.02):
     event, d0, phi, variance, weight = (torch.cat(v) for v in zip(*parts[n_events > 0:], strict=True))
     if len(d0) < min_tracks:
         raise ValueError(f"{len(d0)} tracks are too few to measure the beam line: {min_tracks} needed")
+    if (n := len(event.unique())) < min_events:
+        raise ValueError(f"{n} events are too few to measure the beam line: {min_events} needed")
     design = torch.stack([-torch.sin(phi), torch.cos(phi)], -1)
     square = lambda w: design.T @ (w.unsqueeze(-1) * design)  # noqa: E731
     xy, residual = d0.new_zeros(2), torch.zeros_like(d0)
@@ -173,7 +176,8 @@ def calibrate(head, export, seed=0, batch_size=512, min_splits=200, tolerance=0.
             this share, at most this often.
 
     Returns:
-        the Calibration and info: beam_xy_error (cm), error_scale_error, last_change (the last round's share), n_tracks,
+        the Calibration and info: beam_xy_error (cm), error_scale_error, last_change (the last round's share), settled
+        (whether it is below tolerance), n_tracks,
         n_events, n_splits.
     """
     batches = torch.arange(len(export)).split(batch_size)
@@ -195,13 +199,15 @@ def calibrate(head, export, seed=0, batch_size=512, min_splits=200, tolerance=0.
             break
     return Calibration(xy.tolist(), scale), {
         "beam_xy_error": xy_error.tolist(), "error_scale_error": scale * spread_error / spread, "last_change": spread - 1,
+        "settled": abs(spread - 1) < tolerance,
         "n_tracks": n_tracks, "n_events": len(export), "n_splits": len(difference)}
 
 
 def calibration_losses(calibration, head, inputs, generator, features=None, dof=4.0):
     """
-    The losses (error_nll, dof) whose minimum is calibrate's result, for a trainable calibration: beam, of the input tracks'
-    d0 from its beam line (moves beam_xy only), and split, of split_pulls (moves the error scale only). 0 without tracks.
+    The losses (error_nll, dof) for a trainable calibration: beam, of the input tracks' d0 from its beam line (moves beam_xy
+    only; least at fit_beam's result), and split, of split_pulls (moves the error scale only; least at calibrate's for
+    Gaussian pulls, above it when some are far off). 0 without tracks.
     """
     moved, used = calibration(inputs), inputs["input"]
     weight = inputs["weight"][used]

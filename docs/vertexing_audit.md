@@ -20,7 +20,7 @@ what is known, how it was checked, and what is still to do. Status: **open** / *
   This audit file exists only on the laptop.
 - **To do:** commit (both copies); a real run.
 
-## 2. Hybrid is trained on one quantity and selected on another: fixed (uncommitted)
+## 2. Hybrid is trained on one quantity and selected on another: done
 
 - Training gradient: mean L1 over the events with a fitted PV only, with no term for missed PVs.
 - Validation / checkpoint loss: adds 1.8 cm per missed PV, about 25x a typical residual.
@@ -30,10 +30,10 @@ what is known, how it was checked, and what is still to do. Status: **open** / *
 - Fix: Hybrid early-stops on, and selects `_checkpoint.pth` by, the val PV median among epochs with rate >= 0.85
   (`SELECT_ON`, `<prefix>select_on`). Its logged train loss is now per true-PV event with the penalty, as val is.
   The gradient is unchanged.
-- **Still open:** acceptance gets no gradient at all. A differentiable acceptance term, or training on a
-  fixed event set, is a design question for later.
-- **Relaunch notes:** Pure can resume (`--resume`, about 21 epochs of anneal). Hybrid should restart from scratch,
-  because its old stagnation count was based on the loss. `--resume` resumes both heads, so this takes two runs.
+- **Closed (2026-12-22):** this training is gone. The hybrid's track scorer trains on every labelled track and on a fit
+  of every true vertex, and is selected on S, the share of events with the PV within 0.25 cm in z, where a missed PV
+  fails (vertexing_mathematics.md, 15.2 and 16).
+- **Relaunch notes:** Pure can resume (`--resume`, about 21 epochs of anneal).
 
 ## 3. Backbone context issue: open, must be ruled out before relaunching
 
@@ -84,3 +84,8 @@ From mutation tests on toy events (scratch harness, 2026-12-08). The package has
 - On clean events the following mutants survive, so tests are needed if this code changes: the guard above, the
   connected-vertex loop (`:181`, killed only by chain events), contamination's sum(w^2) (`:201`), and merge off.
 - The exam on this code (4 questions, answer key verified) is set; its walkthrough and study note are still to do.
+
+## 7. `track_chi2` of tracks outside the fit: done
+
+Tracks with weight 0 got their `track_chi2` from a stand-in linearisation. They now use their own perigee and covariance,
+linearised at the PV's seed as the fit's tracks (`HybridVertexHead._track_chi2`); NaN without a covariance.

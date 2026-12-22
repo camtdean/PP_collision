@@ -865,8 +865,16 @@ class DownstreamTrainer():
         settings["track_head_layer_weights"] = getattr(self, "eval_combine_weights", None)
         return make_fingerprint(
             {"backbone": self.params.pretrained_ckpt, "track_head": track_ckpt,
-             "detector": getattr(self.params, "vertex_detector", None),
-             "acts_worker": vertexing.acts.ACTS_WORKER_SCRIPT if settings["use_acts"] else None, **files}, {**settings, **data})
+             "acts_worker": vertexing.acts.ACTS_WORKER_SCRIPT if settings["use_acts"] else None, **files},
+            {**settings, **data}, getattr(self.params, "vertex_detector", None))
+
+    @staticmethod
+    def _in_order(loader, dataset=None, batch_size=None):
+        """A loader of all events of dataset (default: loader's) in order, batched as loader does; the last batch may be
+        smaller (the shared test loader drops it)."""
+        return torch.utils.data.DataLoader(
+            loader.dataset if dataset is None else dataset, batch_size=batch_size or loader.batch_size, shuffle=False,
+            num_workers=loader.num_workers, pin_memory=loader.pin_memory, collate_fn=loader.collate_fn)
 
     def _export_loader(self, split, first, events, batch_size):
         """The dataset of split (train or test) and a loader of its events first to first + events, in order."""
@@ -879,9 +887,7 @@ class DownstreamTrainer():
         if first < 0 or events < 1 or first + events > len(dataset):
             raise ValueError(f"events {first} to {first + events} of the {split} set, which has {len(dataset)}")
         dataset.return_reg = True
-        return dataset, torch.utils.data.DataLoader(
-            torch.utils.data.Subset(dataset, range(first, first + events)), batch_size=batch_size, shuffle=False,
-            num_workers=self.params.num_data_workers, pin_memory=torch.cuda.is_available(), collate_fn=loader.collate_fn)
+        return dataset, self._in_order(loader, torch.utils.data.Subset(dataset, range(first, first + events)), batch_size)
 
     @torch.no_grad()
     def export_tracks(self, split, first, events, path, batch_size, alter="none", alter_seed=0, **sizes):
@@ -1199,7 +1205,7 @@ class DownstreamTrainer():
                   + ("to_cpu", "waiting", "truth") + ("vertex_head",) * hybrid + ("csv",))
         timing = dict.fromkeys(stages, 0.0)
         vertexing.ACTS_TIMING.update(start_s=0.0, propagate_s=0.0, states=0, restarts=0)
-        self._run_frozen(self.val_data_loader, finish, timing, max_events, pretrain, save_csv,
+        self._run_frozen(self._in_order(self.val_data_loader), finish, timing, max_events, pretrain, save_csv,
                          track_features=scorer is not None and scorer.feature_dim > 0)
         wall = timing["wall"]
 

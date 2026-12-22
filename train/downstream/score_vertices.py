@@ -4,17 +4,20 @@ Score HybridVertexHead on exported tracks (export_vertex_tracks.py), and compare
 
     python score_vertices.py score --export <folder> --detector <detector file> [--track_scorer <file>] \\
         [--calibration <file>] --out a.npz
-    python score_vertices.py compare a.npz b.npz [--first 2000]
+    python score_vertices.py compare a.npz b.npz [--untrained u.npz] [--first 2000]
+    python score_vertices.py average --a a1.npz a2.npz ... --b b1.npz b2.npz ... [--first 2000]
 
-compare also reads the evaluation's --save_events files; both files must hold the same events. Needs no backbone or ACTS.
+compare and average (over the same events altered in several ways) also read the evaluation's --save_events files; the files
+compared must hold the same events. Needs no backbone or ACTS.
 """
 import argparse
 
 import numpy as np
 import torch
+import yaml
 from vertexing import HybridVertexHead
 from vertexing.calibration import Calibration
-from vertexing.scores import checks, concat_records, event_record, paired, score, select, summary
+from vertexing.scores import checks, concat_records, event_record, paired, paired_average, score, select, summary
 from vertexing.trackexport import DATA_SETTINGS, TrackExport, check_fingerprint, make_fingerprint, shared_events
 
 
@@ -29,10 +32,24 @@ def load_head(detector, scorer=None, state_dict=None, beam_spot=False, **setting
 
 
 def check_detector(export, detector):
-    """ValueError unless the export was made with this detector file."""
-    ours = make_fingerprint({"detector": detector}, {})["files"]["detector"]
-    if export.fingerprint["files"].get("detector") != ours:
+    """ValueError unless the export was made with this detector file and its track settings (the rest of its vertex_head
+    may differ)."""
+    # (the tracks of an export are through ACTS already)
+    settings = {key: value for key, value in load_head(detector).track_settings()[0].items() if key not in ("use_acts",
+                                                                                                         "acts_energy_loss")}
+    ours, theirs = make_fingerprint({}, settings, detector), export.fingerprint
+    if theirs["files"].get("detector") != ours["files"]["detector"]:
         raise ValueError(f"the export was made with another detector file than {detector}")
+    different = [f"{key} ({theirs['settings'][key]} / {value})" for key, value in ours["settings"].items()
+                 if theirs["settings"].get(key, value) != value]
+    if different:
+        raise ValueError(f"the export was made with other track settings than {detector}: {', '.join(different)}")
+
+
+def vertex_settings(detector):
+    """The detector file's vertex_head block."""
+    with open(detector) as f:
+        return yaml.safe_load(f).get("vertex_head") or {}
 
 
 @torch.no_grad()
@@ -73,6 +90,9 @@ def load_export(args):
         return export, {}
     saved = torch.load(args.track_scorer, map_location="cpu", weights_only=True)
     check_fingerprint(saved["fingerprint"], export.fingerprint, ignore=DATA_SETTINGS)
+    then, now = saved.get("vertex_settings", {}), vertex_settings(args.detector)
+    if changed := sorted(key for key in {*then, *now} if then.get(key) != now.get(key)):
+        print(f"note: the scorer was trained with other vertex settings: {', '.join(changed)}")
     return TrackExport(args.export, args.first, args.last) if saved["scorer"]["feature_dim"] else export, saved
 
 
@@ -83,9 +103,9 @@ def scorer_hash(path):
 
 def load_calibration(path, export, track_scorer):
     """The settings in a calibration file (calibrate_vertices.py); ValueError unless it was measured on tracks made like
-    export's, with this scorer file."""
+    export's and altered the same way, with this scorer file."""
     calibration, info = Calibration.load(path)
-    check_fingerprint(info["fingerprint"], export.fingerprint, ignore=DATA_SETTINGS)
+    check_fingerprint(info["fingerprint"], export.fingerprint, ignore={*DATA_SETTINGS} - {"alter", "alter_hits"})
     if info["track_scorer"] != scorer_hash(track_scorer):
         raise ValueError(f"{path} was measured with another track scorer (or with or without one)")
     return calibration.settings()
@@ -109,7 +129,7 @@ def run_score(args):
 
 def run_compare(args):
     """The compare command."""
-    a, b = (select(dict(np.load(path)), args.first, args.last) for path in (args.a, args.b))
+    a, b, untrained = (path and select(dict(np.load(path)), args.first, args.last) for path in (args.a, args.b, args.untrained))
     for path, record in ((args.a, a), (args.b, b)):
         print("\n  ".join([path, *full_summary(record)]))
     print(f"difference, {args.b} - {args.a}:")
@@ -119,8 +139,23 @@ def run_compare(args):
             ("fake SVs per 1000 events", 1000, "", lambda r: r["n_sv_fake"].mean())):
         difference, error = paired(a, b, statistic)
         print(f"  {name}: {scale * difference:+.3g} +- {scale * error:.2g}{unit}")
-    for number, (text, verdict) in enumerate(checks(a, b), 1):
+    for number, (text, verdict) in enumerate(checks(a, b, untrained), 1):
         print(f"check {number}, {text}: {verdict}")
+
+
+def run_average(args):
+    """The average command."""
+    if len(args.a) != len(args.b):
+        raise ValueError(f"{len(args.a)} files for --a and {len(args.b)} for --b")
+    pairs = [[select(dict(np.load(path)), args.first, args.last) for path in pair] for pair in zip(args.a, args.b, strict=True)]
+    share = lambda r: score(r)[0]  # noqa: E731
+    print("PV within 0.25 cm in z, b - a:")
+    for a, b, pair in zip(args.a, args.b, pairs, strict=True):
+        difference, error = paired(*pair, share)
+        verdict = "can't tell" if not np.isfinite([difference, error]).all() else "fail" if difference < -2 * error else "pass"
+        print(f"  {b} - {a}: {100 * difference:+.2f} +- {100 * error:.2f}%, not below by more than twice the error: {verdict}")
+    mean, error = paired_average(pairs, share)
+    print(f"average: {100 * mean:+.2f} +- {100 * error:.2f}% (the same events drawn in all)")
 
 
 def main(argv=None):
@@ -139,8 +174,13 @@ def main(argv=None):
     two = commands.add_parser("compare", help="two results on the same events: b against a")
     two.add_argument("a", help="the baseline's .npz")
     two.add_argument("b", help="the other's .npz")
+    two.add_argument("--untrained", default=None, help="the untrained hybrid's .npz, for the check of the real SVs")
     two.set_defaults(run=run_compare)
-    for command in (one, two):
+    three = commands.add_parser("average", help="b against a, averaged over the same events altered in several ways")
+    three.add_argument("--a", required=True, nargs="+", help="one head's .npz per alteration")
+    three.add_argument("--b", required=True, nargs="+", help="the other's, in the same order")
+    three.set_defaults(run=run_average)
+    for command in (one, two, three):
         command.add_argument("--first", type=int, default=0, help="first event used")
         command.add_argument("--last", type=int, default=None, help="end of the events used (default: all)")
     args = parser.parse_args(argv)

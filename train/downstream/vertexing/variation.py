@@ -61,15 +61,17 @@ def alter_hits(points, padding_mask, normalization, beam_shift=(0.0, 0.0), extra
     return new.gather(1, kept.unsqueeze(-1).expand(-1, -1, new.shape[-1])).masked_fill(~real.unsqueeze(-1), pad_value), real, kept
 
 
-def vary_tracks(inputs, truth, generator, error_scale, resolution=1.5, misstatement=0.1, beam=0.02, drop=0.1):
+def vary_tracks(inputs, truth, generator, true_error_ratio=0.71, resolution=1.5, misstatement=0.1, beam=0.02, drop=0.1):
     """
     A batch of the vertex fit's tracks with a random change of each event.
 
     Args:
         inputs, truth: TrackBuilder's second dict and its truth (trackexport.TrackExport.batch's); not changed.
         generator: of the random numbers, on their device.
-        error_scale: the TrackBuilder's track_error_scale, by which the stated errors exceed the measured ones.
-        resolution: the errors grow by a factor f from 1 to this (uniform in log f), and d0 and z0 are smeared to match.
+        true_error_ratio: true / stated d0 and z0 errors of the tracks as they come (0.71: measured on simulation at
+            track_error_scale 2.5).
+        resolution: the errors grow by a factor f from 1 to this (uniform in log f), and d0 and z0 are smeared to match
+            (not where the covariance is not positive definite).
         misstatement: the stated errors alone are then up to this share too large or too small.
         beam: the event moves by up to this in x and y (cm) while the beam line it is measured from stays.
         drop: probability that a track is lost.
@@ -80,7 +82,8 @@ def vary_tracks(inputs, truth, generator, error_scale, resolution=1.5, misstatem
     f = resolution ** uniform(n_events, 1)
     stated = f * (1 + misstatement) ** (2 * uniform(n_events, 1) - 1)
     noise = torch.randn((*weight.shape, 2, 1), generator=generator, device=weight.device, dtype=weight.dtype)
-    root = torch.linalg.cholesky(inputs["covariance"][..., :2, :2]) / error_scale
+    root, failed = torch.linalg.cholesky_ex(inputs["covariance"][..., :2, :2])
+    root = true_error_ratio * root.masked_fill((failed != 0)[..., None, None], 0.0)
     perigee[..., :2] += (f ** 2 - 1).sqrt().unsqueeze(-1) * (root @ noise).squeeze(-1)
     # a track moved by (x, y): its perigee to the fixed beam line slides along it
     move = torch.cat([beam * (2 * uniform(n_events, 2) - 1), weight.new_zeros(n_events, 1)], -1).unsqueeze(1)

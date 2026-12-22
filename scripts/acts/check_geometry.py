@@ -60,7 +60,8 @@ def main():
         keys = ("volume", "boundary", "layer", "approach", "sensitive", "extra")
         gid_of = lambda e: tuple(e.get(k, 0) for k in keys)  # noqa: E731
         unmatched = [e for e in entries if gid_of(e) not in ids]
-        bare = [e for e in entries if gid_of(e) in ids - ids_with_material]
+        without = ids - ids_with_material
+        bare = [e for e in entries if gid_of(e) in without]
         print(f"material map: {len(entries)} surface entries, {len(entries) - len(unmatched)} have a surface "
               f"({len(bare)} of them without material), {len(unmatched)} have none")
         for what, some in (("no surface for", unmatched), ("no material on", bare)):

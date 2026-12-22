@@ -88,19 +88,35 @@ def score(record, window=0.25):
     return good.mean(), np.sqrt(good.mean() * (1 - good.mean()) / len(good))
 
 
-def paired(record_a, record_b, statistic, samples=1000, seed=0):
-    """statistic(record_b) - statistic(record_a) and its error, from samples bootstrap draws of the events both records
-    hold (in the same order: else ValueError)."""
-    n = len(record_a["true_z"])
-    if n != len(record_b["true_z"]) or not (np.array_equal(record_a["true_z"], record_b["true_z"], equal_nan=True)
-                                            and np.array_equal(record_a["has_pv"], record_b["has_pv"])):
+def _check_same_events(record_a, record_b):
+    """ValueError unless both records hold the same events in the same order."""
+    if not (np.array_equal(record_a["true_z"], record_b["true_z"], equal_nan=True)
+            and np.array_equal(record_a["has_pv"], record_b["has_pv"])):
         raise ValueError("the two records do not hold the same events")
+
+
+def paired_average(pairs, statistic, samples=1000, seed=0):
+    """The mean over pairs (record_a, record_b) of statistic(record_b) - statistic(record_a), and its error from samples
+    bootstrap draws of the events, the same ones in every pair. The pairs: the same events, each altered in another way;
+    ValueError where the events within a pair, or the pairs' numbers of events, differ."""
+    for a, b in pairs:
+        _check_same_events(a, b)
+    n = len(pairs[0][0]["true_z"])
+    if any(len(a["true_z"]) != n for a, _ in pairs):
+        raise ValueError("the pairs do not hold the same number of events")
+    mean = lambda take: np.mean([statistic(take(b)) - statistic(take(a)) for a, b in pairs])  # noqa: E731
     rng, differences = np.random.default_rng(seed), []
     for _ in range(samples):
         events = rng.integers(n, size=n)
-        differences.append(statistic(_take(record_b, events)) - statistic(_take(record_a, events)))
+        differences.append(mean(lambda r: _take(r, events)))  # noqa: B023
     differences = np.array(differences)[np.isfinite(differences)]
-    return statistic(record_b) - statistic(record_a), differences.std() if len(differences) > 1 else np.nan
+    return mean(lambda r: r), differences.std() if len(differences) > 1 else np.nan
+
+
+def paired(record_a, record_b, statistic, samples=1000, seed=0):
+    """statistic(record_b) - statistic(record_a) and its error, from samples bootstrap draws of the events both records
+    hold (in the same order: else ValueError)."""
+    return paired_average([(record_a, record_b)], statistic, samples, seed)
 
 
 def pull_spread(residual, sigma):
@@ -139,34 +155,39 @@ def summary(record, window=0.25):
         f"SV decay length pull spread: {number(pull_spread(record['sv_length_residual'], record['sv_length_sigma']))}"]
 
 
-def checks(record_a, record_b, window=0.25, target=0.8, sv_loss=0.1, spread=(0.8, 1.2)):
+def checks(record_a, record_b, untrained=None, window=0.25, target=0.8, sv_loss=0.1, spread=(0.8, 1.2)):
     """
     The design's success checks of a head b against the baseline a, on the same events: lines of text, each with pass, fail
     or can't tell (within its error of the limit, or nothing to judge).
 
-    Args: window (cm): score's; target: the least S; sv_loss: the largest share of the real SVs lost; spread: the pull
-    spreads allowed.
+    Args: untrained: the untrained hybrid's record, which the SVs are held against (None: can't tell); window (cm):
+    score's; target: the least S; sv_loss: the largest share of the real SVs lost; spread: the pull spreads allowed (the
+    SVs' fails only when more than twice its error outside).
     """
-    def verdict(value, error, low=-np.inf, high=np.inf):
-        if not np.isfinite([value, error]).all() or min(abs(value - low), abs(value - high)) < error:
+    def verdict(value, error, low=-np.inf, high=np.inf, fails_at=1):
+        outside = max(low - value, value - high)
+        if not np.isfinite([value, error]).all() or -error < outside < fails_at * error:
             return "can't tell"
-        return "pass" if low <= value <= high else "fail"
+        return "pass" if outside <= 0 else "fail"
     statistic = lambda r: score(r, window)[0]  # noqa: E731
     s, s_error = score(record_b, window)
     difference, error = paired(record_a, record_b, statistic)
-    # b keeps enough real SVs: n_b - (1 - sv_loss) n_a >= 0, with its paired error
-    n_a, n_b = (r["n_sv_real"].sum() for r in (record_a, record_b))
-    margin = record_b["n_sv_real"] - (1 - sv_loss) * record_a["n_sv_real"]
-    pulls = [("PV z", (record_b["reco_z"] - record_b["true_z"])[record_b["has_pv"]], record_b["sigma_z"][record_b["has_pv"]]),
-             ("SV decay length", record_b["sv_length_residual"], record_b["sv_length_sigma"])]
+    svs = (f"real SVs at most {100 * sv_loss:.0f}% fewer than the untrained hybrid's (needs its record: --untrained)", "can't tell")
+    if untrained is not None:       # n - (1 - sv_loss) n_untrained >= 0, with its paired error
+        _check_same_events(untrained, record_b)
+        n_untrained, margin = untrained["n_sv_real"].sum(), record_b["n_sv_real"] - (1 - sv_loss) * untrained["n_sv_real"]
+        svs = (f"real SVs {record_b['n_sv_real'].sum()} of the untrained hybrid's {n_untrained}, at most {100 * sv_loss:.0f}% "
+               "lost", verdict(margin.sum(), margin.std() * np.sqrt(len(margin)), low=0.0) if n_untrained else "can't tell")
+    pv = record_b["has_pv"]
+    pulls = [("PV z", (record_b["reco_z"] - record_b["true_z"])[pv], record_b["sigma_z"][pv], 1),
+             ("SV decay length", record_b["sv_length_residual"], record_b["sv_length_sigma"], 2)]
     lines = [(f"PV within {window} cm in z, {100 * s:.2f} +- {100 * s_error:.2f}%, at least {100 * target:.0f}%",
               verdict(s, s_error, low=target)),
              (f"better than the baseline by {100 * difference:+.2f}%, more than twice the error {100 * error:.2f}%",
               "can't tell" if not np.isfinite([difference, error]).all() else "pass" if difference > 2 * error else "fail"),
-             (f"real SVs {n_b} of the baseline's {n_a}, at most {100 * sv_loss:.0f}% lost",
-              verdict(margin.sum(), margin.std() * np.sqrt(len(margin)), low=0.0) if n_a else "can't tell")]
-    for name, residual, sigma in pulls:
+             svs]
+    for name, residual, sigma, fails_at in pulls:
         value, value_error = pull_spread(residual, sigma)
         lines.append((f"{name} pull spread {value:.2f} +- {value_error:.2f}, {spread[0]} to {spread[1]}",
-                      verdict(value, value_error, *spread)))
+                      verdict(value, value_error, *spread, fails_at)))
     return lines

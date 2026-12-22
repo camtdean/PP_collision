@@ -137,7 +137,7 @@ class SecondaryVertices(nn.Module):
             valid_slot = torch.arange(K, device=device) < score.shape[1]
         else:
             valid_slot = torch.ones(K, dtype=torch.bool, device=device)
-        seed_ok = (score.gather(1, best) > 0.5) & valid_slot
+        seed_ok = (score.gather(1, best) > 0.5) & valid_slot & (torch.arange(K, device=device) < self.sv_max_seeds)
         seed = torch.where(seed_ok.unsqueeze(-1), seeds.gather(1, best.unsqueeze(-1).expand(-1, -1, 3)), torch.nan)
         seed_pair_dca = pair_dca.gather(1, best).masked_fill(~seed_ok, torch.nan)
         pair = pairs.gather(1, best.unsqueeze(-1).expand(-1, -1, 2))

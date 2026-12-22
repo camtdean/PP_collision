@@ -13,7 +13,7 @@ import torch
 
 from .tracks import STAND_IN_PERIGEE
 
-FORMAT = 1                  # raised when the stored values change their meaning
+FORMAT = 2                  # raised when the stored values change their meaning
 # a fingerprint's settings that say which events, not how their tracks are made
 DATA_SETTINGS = ("split", "data_root", "dataset_events", "events", "truth_radius", "alter", "alter_hits", "alter_seed")
 _NAN3 = (math.nan,) * 3
@@ -87,17 +87,23 @@ def pad_truth(events):
 # Fingerprint
 # ------------------------------------------------------------------------------------------------
 
-def make_fingerprint(files, settings):
-    """What an export was made with: the SHA-256 of each of files ({name: path or None}), settings (plain values;
-    "events": the range exported) and the format."""
+def make_fingerprint(files, settings, detector=None):
+    """What an export was made with: the SHA-256 of each of files ({name: path or None}) and of what the detector file says
+    outside its vertex_head block (whose track settings belong in settings), settings (plain values; "events": the range
+    exported) and the format."""
     def sha256(path):
         digest = hashlib.sha256()
         with open(path, "rb") as f:
             while block := f.read(1 << 24):
                 digest.update(block)
         return digest.hexdigest()
+    if detector is not None:
+        import yaml
+        with open(detector) as f:
+            values = {key: value for key, value in yaml.safe_load(f).items() if key != "vertex_head"}
+        detector = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
     return json.loads(json.dumps({"format": FORMAT, "settings": settings, "files": {
-        name: None if path is None else sha256(path) for name, path in files.items()}}))
+        **{name: None if path is None else sha256(path) for name, path in files.items()}, "detector": detector}}))
 
 
 def check_fingerprint(a, b, ignore=()):
