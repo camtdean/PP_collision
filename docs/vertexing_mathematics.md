@@ -568,11 +568,12 @@ $(b_x, b_y, z_b)$, widths $\sigma_{xy}$ in $x$ and $y$ and $\sigma_{z,b}$ in $z$
 **2. Preselection** (membership $f_i$, soft, over all input tracks):
 
 $$
-f_i = S_\text{below}\big(\lvert z_{0,i} - z_\text{seed}\rvert;\ 0.1\ \text{cm}\big)\cdot
+f_i = S_\text{below}\big(\lvert z_{0,i} - z_\text{seed}\rvert;\ \Delta z\big)\cdot
 S_\text{below}\Big(\sqrt{(d_0'/\sigma_{d_0'})^2 + (z_0'/\sigma_{z_0'})^2};\ 5\Big)\cdot p_i,
 $$
 
-with $d_0', z_0'$ and their errors from the perigee at the seed (§7) and $p_i = 1$ without a track scorer. A track is linked if $f_i > 0.5$. If no track is
+with $\Delta z$ = 0.1 cm by default (`tracks_max_z_interval`, ACTS's) and 1 cm in the sPHENIX detector file: several times the TPC tracks' $z_0$
+error (about 0.2 cm), so that a vertex keeps its tracks. $d_0', z_0'$ and their errors are from the perigee at the seed (§7); $p_i = 1$ without a track scorer. A track is linked if $f_i > 0.5$. If no track is
 linked, the seed moves to the nearest unused track's $z_0$ (the prior stays); if still none, the search stops.
 
 **3. Fit** the new vertex together with every kept vertex it shares linked tracks with (§9).

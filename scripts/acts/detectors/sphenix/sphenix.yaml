@@ -56,4 +56,5 @@ acts:                          # use_acts is on when image (or command) is set
 
 # any other HybridVertexHead argument (HybridVertexHead's defaults otherwise)
 vertex_head:
+  tracks_max_z_interval: 1.0   # cm: a vertex's tracks, |z0 - z_seed|; several times the TPC tracks' z0 error (~0.2 cm)
   average_fallback: true       # an event whose tracks give no vertex (often a single track): their mean z0
