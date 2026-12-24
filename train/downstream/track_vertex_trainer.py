@@ -20,7 +20,6 @@ from vertexing.scores import concat_records, score
 from vertexing.trackformat import Tracks, from_particle_head
 from vertexing.trackvertexhead import TrackVertexHead
 
-LINE_UNITS = (1.0, 10.0, 1.0, 1.0, 0.004)       # cm, cm, rad, rad, 1/cm: the units of FittedLine's likelihood
 _FITS = ("line", "covariance", "decay_line", "decay_covariance")
 
 
@@ -89,8 +88,7 @@ def line_batch_losses(net, batch):
     """train's batch_losses for FittedLine: matrix_nll of the PV line and of the decay line, each the mean over the tracks."""
     terms = {}
     for name, (residual, whiten) in zip(("pv_line_nll", "decay_line_nll"), _line_errors(net, batch), strict=True):
-        unit = residual.new_tensor(LINE_UNITS)
-        terms[name] = matrix_nll(residual / unit, whiten * unit).sum() / max(len(residual), 1)
+        terms[name] = matrix_nll(residual, whiten).sum() / max(len(residual), 1)
     return sum(terms.values()), {key: value.detach() for key, value in terms.items()}
 
 

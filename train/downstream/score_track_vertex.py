@@ -12,9 +12,13 @@ Kind: the reconstruction's score. --tracks fitted: the tracks it was trained on 
 """
 import argparse
 import os
+import sys
 
 import numpy as np
 import torch
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))        # fm4npp
+
 from particle_trainer import _outputs
 from score_vertices import load_head
 from track_vertex_trainer import load_fitted_line, load_vertex_head

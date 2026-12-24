@@ -11,9 +11,13 @@ Kind: reconstruction. Takes the caches the particle head was trained with; write
 """
 import argparse
 import os
+import sys
 
 import numpy as np
 import torch
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))        # fm4npp
+
 from particle_trainer import load_particle_head, train
 from score_vertices import load_head
 from track_vertex_trainer import (
@@ -95,7 +99,6 @@ def main(args):
               {**settings, "line": line_settings, "epochs": args.line_epochs, "max_lr": args.line_max_lr, "warmup_epochs": 0,
                "weight_decay": args.line_weight_decay, "full_val_every": 1}, folder)
         args.fitted_line = os.path.join(folder, "checkpoint.pt")
-        fitted_line.requires_grad_(False).eval()
     args.fitted_line = os.path.abspath(args.fitted_line)
     torch.manual_seed(args.seed)
     vertex_settings = {key: getattr(args, key) for key in ("embed_dim", "num_layers", "n_slots", "dropout")}
