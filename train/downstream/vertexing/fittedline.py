@@ -1,7 +1,8 @@
 """
-fittedline.py: FittedLine, each track's line from an exact fit to the hits ParticleHead gives it, with learned errors.
+fittedline.py: FittedLine, two lines per track from exact fits to the hits ParticleHead gives it: one with a learned correction, for
+the primary vertex, and the uncorrected one, for decays; both with learned errors.
 
-Kind: reconstruction. Takes ParticleHead's output and the hits; gives the same output with the fit's lines and errors.
+Kind: reconstruction. Takes ParticleHead's output and the hits; gives the same output with these lines and errors.
 
 Shapes: B events, N hits, P track slots, E the particle head's width.
 """
@@ -28,32 +29,36 @@ def _whitening(covariance):
 
 class FittedLine(nn.Module):
     """
-    The line of each track from fit_hits on its hits (each hit on its most probable track). Its error matrix: the fit's, from the
-    hit errors, with the squares of five learned errors added to the diagonal, read from the track's state. Only these are
-    trained: no gradient reaches the particle head or the fit.
+    Two lines per track, from fit_hits on its hits (each hit on its most probable track):
+        the PV line: the fit to all hits plus a learned correction, which knows that most tracks start at the beam line and pulls
+            displaced ones towards it;
+        the decay line: the fit without the hits the first fit has past half a turn, uncorrected. Also the one to measure the beam
+            line's position with.
+    Each error matrix: its fit's, from the hit errors, with the squares of five learned errors added to the diagonal. A small
+    network gives the correction and both sets of errors from the track's state and the fitted line. Only the network is
+    trained: no gradient reaches the particle head or the fits.
 
     Args:
         detector: Detector, the field, beam line, hit normalization and hit errors.
         state_dim: E.
-        error_start: the learned errors before training (d0 cm, z0 cm, phi, theta, charge / pT 1/GeV), the same for all tracks.
-        min_hits: tracks with fewer hits are not fitted.
+        error_start: the learned errors before training (d0 cm, z0 cm, phi, theta, charge / pT 1/GeV), the same for all tracks and
+            both lines; also the units of the correction, which starts at 0.
+        min_hits: tracks with fewer hits are not fitted; the decay line keeps all hits where fewer would be left.
     """
 
     def __init__(self, detector, state_dim=256, error_start=(0.1, 0.1, 0.01, 0.01, 0.05), min_hits=3):
         super().__init__()
         self.detector, self.min_hits = detector, min_hits
-        self.error_mlp = nn.Sequential(
-            nn.LayerNorm(state_dim), nn.Linear(state_dim, state_dim), nn.GELU(), nn.Linear(state_dim, 5))
-        nn.init.zeros_(self.error_mlp[-1].weight)
-        nn.init.zeros_(self.error_mlp[-1].bias)
+        self.norm = nn.LayerNorm(state_dim)
+        self.mlp = nn.Sequential(nn.Linear(state_dim + 6, state_dim), nn.GELU(), nn.Linear(state_dim, state_dim), nn.GELU(),
+                                 nn.Linear(state_dim, 15))
+        nn.init.zeros_(self.mlp[-1].weight)
+        nn.init.zeros_(self.mlp[-1].bias)
         # a setting, not a weight: not in checkpoints
         self.register_buffer("error_start", torch.tensor(error_start), persistent=False)
 
-    @torch.no_grad()
-    def fit(self, points, mask_probs, padding_mask):
-        """The fit's lines (B, P, 5), ParticleHead's parameters, and their covariance (B, P, 5, 5) from the hit errors; float64,
-        NaN without a fit."""
-        fit = fit_hits(points, mask_probs, padding_mask, self.detector, self.min_hits)
+    def _line(self, fit):
+        """A HitFit's lines (B, P, 5), ParticleHead's parameters, and their covariance (B, P, 5, 5) from the hit errors."""
         d0, z0, phi, theta, qop = fit.perigee()[..., :5].unbind(-1)
         sin, one = torch.sin(theta), torch.ones_like(theta)
         derivatives = torch.diag_embed(torch.stack([one, one, one, one, 1 / sin], -1))      # charge / pT = q/p / sin(theta)
@@ -61,15 +66,35 @@ class FittedLine(nn.Module):
         return (torch.stack([d0, z0, phi, theta, qop / sin], -1),
                 derivatives @ fit.covariance(torch.zeros_like(fit.n_hits), False) @ derivatives.mT)
 
+    @torch.no_grad()
+    def fit(self, points, mask_probs, padding_mask):
+        """(line, covariance) of the fit to all hits, and (line, covariance) of the one without the hits past half a turn; float64,
+        NaN without a fit."""
+        fit = lambda probs: fit_hits(points, probs, padding_mask, self.detector, self.min_hits)
+        first = fit(mask_probs)
+        keep = first.assigned & (first.helix["hit_s"] >= 0)         # arc length from the beam line, in [-half a turn, half a turn)
+        n_left = torch.zeros_like(first.n_hits).scatter_add_(1, first.track, keep.to(first.n_hits.dtype))
+        keep = keep | (n_left < self.min_hits).gather(1, first.track)
+        return self._line(first), self._line(fit(mask_probs * keep.unsqueeze(-1)))
+
     def forward(self, out, points, padding_mask):
         """
         Args:
             out: ParticleHead's output; points (B, N, 4), padding_mask (B, N): the hits it was made from.
 
-        Returns out with, in float64, line (B, P, 5) and whiten (B, P, 5, 5) of the fit, and learned_error (B, P, 5), the errors
-        added. Tracks without a fit (too few hits, or no usable error matrix): line NaN, to which the TrackBuilder gives no weight.
+        Returns out with, in float64, line (B, P, 5) and whiten (B, P, 5, 5) of the PV line, decay_line and decay_whiten of the decay
+        line, and learned_error, decay_learned_error (B, P, 5), the errors added. Tracks without a fit (too few hits, or no usable
+        error matrix): line NaN, to which the TrackBuilder gives no weight.
         """
-        line, covariance = self.fit(points, out["mask_probs"], padding_mask)
-        error = self.error_start.double() * self.error_mlp(out["state"].detach()).double().exp()
+        (line, covariance), (decay_line, decay_covariance) = self.fit(points, out["mask_probs"], padding_mask)
+        d0, z0, phi, theta, curvature = line.unbind(-1)
+        seen = torch.stack([torch.asinh(d0), torch.asinh(z0 / 10), torch.cos(phi), torch.sin(phi), theta, torch.asinh(curvature)], -1)
+        state = self.norm(out["state"].detach())
+        move, error, decay_error = self.mlp(torch.cat([state, seen.nan_to_num().to(state.dtype)], -1)).double().split(5, -1)
+        error, decay_error = (self.error_start.double() * e.exp() for e in (error, decay_error))
         whiten, good = _whitening(covariance + torch.diag_embed(error ** 2))
-        return {**out, "line": line.masked_fill(~good.unsqueeze(-1), torch.nan), "whiten": whiten, "learned_error": error}
+        decay_whiten, decay_good = _whitening(decay_covariance + torch.diag_embed(decay_error ** 2))
+        return {**out, "line": (line + self.error_start.double() * move).masked_fill(~good.unsqueeze(-1), torch.nan),
+                "whiten": whiten, "learned_error": error,
+                "decay_line": decay_line.masked_fill(~decay_good.unsqueeze(-1), torch.nan),
+                "decay_whiten": decay_whiten, "decay_learned_error": decay_error}
