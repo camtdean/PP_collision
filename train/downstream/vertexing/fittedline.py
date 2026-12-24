@@ -103,17 +103,21 @@ class FittedLine(nn.Module):
         line, and learned_error, decay_learned_error (B, P, 5), the errors added. Tracks without a fit (too few hits, or no usable
         error matrix), or corrected to a theta outside (0, pi): line NaN, to which the TrackBuilder gives no weight.
         """
-        (line, covariance), (decay_line, decay_covariance) = self.fit(points, out["mask_probs"], padding_mask)
+        return {**out, **self.lines(out["state"], *self.fit(points, out["mask_probs"], padding_mask))}
+
+    def lines(self, state, fitted, decay_fitted):
+        """forward's new entries from the tracks' state (B, P, E) and fit's two results."""
+        (line, covariance), (decay_line, decay_covariance) = fitted, decay_fitted
         d0, z0, curvature = (torch.asinh(line[..., k] / scale) for k, scale in zip((0, 1, 4), self.input_scale, strict=True))
         seen = torch.stack([d0, z0, torch.cos(line[..., 2]), torch.sin(line[..., 2]), line[..., 3], curvature], -1)
-        state = self.norm(out["state"].detach())
+        state = self.norm(state.detach())
         move, error, decay_error = self.mlp(torch.cat([state, seen.nan_to_num().to(state.dtype)], -1)).double().split(5, -1)
         error, decay_error = (self.error_start.double() * e.exp() for e in (error, decay_error))
         whiten, good = _whitening(covariance + torch.diag_embed(error ** 2))
         decay_whiten, decay_good = _whitening(decay_covariance + torch.diag_embed(decay_error ** 2))
         line = line + self.error_start.double() * move
         good = good & (line[..., 3] > 0) & (line[..., 3] < torch.pi)
-        return {**out, "line": line.masked_fill(~good.unsqueeze(-1), torch.nan),
+        return {"line": line.masked_fill(~good.unsqueeze(-1), torch.nan),
                 "whiten": whiten, "learned_error": error,
                 "decay_line": decay_line.masked_fill(~decay_good.unsqueeze(-1), torch.nan),
                 "decay_whiten": decay_whiten, "decay_learned_error": decay_error}

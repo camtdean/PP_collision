@@ -4,7 +4,9 @@ scores.py: the numbers a vertex head is judged by, from its outputs and the trut
 """
 import numpy as np
 
-_SV_KEYS = ("sv_event", "sv_length_residual", "sv_length_sigma")        # one entry per real SV, the others per event
+# a record's keys with one entry per real SV or per true decay (particlescores.sv_record), each group's first its events; the
+# others: per event
+_ENTRY_KEYS = (("sv_event", "sv_length_residual", "sv_length_sigma"), ("decay_event", "lowest_pt", "found", "distance"))
 
 
 def match_svs(valid, members, track_sv, n_sv):
@@ -57,20 +59,24 @@ def event_record(out, truth):
 
 
 def concat_records(records):
-    """The records of successive batches as one."""
-    first = np.cumsum([0] + [len(r["true_z"]) for r in records])
+    """The records of successive batches as one (event_record's, sv_record's, or both in one)."""
+    first = np.cumsum([0] + [len(r["true_z"] if "true_z" in r else r["n_decay"]) for r in records])
     joined = {key: np.concatenate([r[key] for r in records]) for key in records[0]}
-    joined["sv_event"] = np.concatenate([r["sv_event"] + n for r, n in zip(records, first, strict=False)])
+    for event, *_ in _ENTRY_KEYS:
+        if event in joined:
+            joined[event] = np.concatenate([r[event] + n for r, n in zip(records, first, strict=False)])
     return joined
 
 
 def _take(record, events):
-    """The record of the events (indices; repeats allowed), their SVs with them."""
-    start = np.searchsorted(record["sv_event"], events)
-    count = np.searchsorted(record["sv_event"], events, side="right") - start
-    at = np.repeat(start - np.cumsum(count) + count, count) + np.arange(count.sum())
-    taken = {key: value[at if key in _SV_KEYS else events] for key, value in record.items()}
-    taken["sv_event"] = np.repeat(np.arange(len(events)), count)
+    """The record of the events (indices; repeats allowed), their SVs and decays with them."""
+    taken = {key: value[events] for key, value in record.items() if not any(key in keys for keys in _ENTRY_KEYS)}
+    for event, *keys in _ENTRY_KEYS:
+        if event in record:
+            start = np.searchsorted(record[event], events)
+            count = np.searchsorted(record[event], events, side="right") - start
+            at = np.repeat(start - np.cumsum(count) + count, count) + np.arange(count.sum())
+            taken.update({event: np.repeat(np.arange(len(events)), count), **{key: record[key][at] for key in keys}})
     return taken
 
 
