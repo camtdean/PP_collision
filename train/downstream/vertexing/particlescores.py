@@ -34,6 +34,7 @@ def own_particle(out, truth, mask, threshold=0.5):
     return torch.where(own.any(-1), own.int().argmax(-1), -1)
 
 
+@torch.no_grad()
 def particle_record(out, truths, mask, threshold=0.5, first_event=0):
     """
     The record of a batch of B events (dict of arrays); batches: concatenate each key's.
