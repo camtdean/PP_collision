@@ -1,15 +1,27 @@
 """
 fittedline.py: FittedLine, two lines per track from exact fits to the hits ParticleHead gives it: one with a learned correction, for
-the primary vertex, and the uncorrected one, for decays; both with learned errors.
+the primary vertex, and the uncorrected one, for decays; both with learned errors. Curvature takes the place of charge / pT, so no field is needed.
 
 Kind: reconstruction. Takes ParticleHead's output and the hits; gives the same output with these lines and errors.
 
 Shapes: B events, N hits, P track slots, E the particle head's width.
 """
+import copy
+
 import torch
 import torch.nn as nn
 
+from .helix_tools import K_CM
 from .hitfit import fit_hits
+
+# T: the field in which charge / pT is the signed curvature in 1/cm (positive: clockwise) and pT the radius in cm. With it as their
+# uniform field, from_particle_head and the vertex heads work in curvature, and noise_pt_threshold is a smallest radius in cm.
+CURVATURE_BZ = 1 / K_CM
+
+
+def curvature_line(line, bz):
+    """Lines (..., 5) with charge / pT (1/GeV), such as true_line's in the field bz (T), with the curvature (1/cm) in its place."""
+    return torch.cat([line[..., :4], K_CM * bz * line[..., 4:]], -1)
 
 
 def _whitening(covariance):
@@ -38,17 +50,22 @@ class FittedLine(nn.Module):
     network gives the correction and both sets of errors from the track's state and the fitted line. Only the network is
     trained: no gradient reaches the particle head or the fits.
 
+    Lines: d0 (cm), z0 (cm), phi, theta, signed curvature (1/cm, positive: clockwise); see CURVATURE_BZ.
+
     Args:
-        detector: Detector, the field, beam line, hit normalization and hit errors.
+        detector: Detector, the beam line, hit normalization and hit errors; its field is not used.
         state_dim: E.
-        error_start: the learned errors before training (d0 cm, z0 cm, phi, theta, charge / pT 1/GeV), the same for all tracks and
-            both lines; also the units of the correction, which starts at 0.
+        error_start: the learned errors before training, in the lines' units, the same for all tracks and both lines; also the
+            units of the correction, which starts at 0.
+        input_scale: d0 (cm), z0 (cm) and curvature (1/cm) enter the network as asinh(value / this).
         min_hits: tracks with fewer hits are not fitted; the decay line keeps all hits where fewer would be left.
     """
 
-    def __init__(self, detector, state_dim=256, error_start=(0.1, 0.1, 0.01, 0.01, 0.05), min_hits=3):
+    def __init__(self, detector, state_dim=256, error_start=(0.1, 0.1, 0.01, 0.01, 0.0002), input_scale=(1.0, 10.0, 0.004),
+                 min_hits=3):
         super().__init__()
-        self.detector, self.min_hits = detector, min_hits
+        self.detector, self.input_scale, self.min_hits = copy.copy(detector), input_scale, min_hits
+        self.detector.Bz, self.detector.field_map = CURVATURE_BZ, None
         self.norm = nn.LayerNorm(state_dim)
         self.mlp = nn.Sequential(nn.Linear(state_dim + 6, state_dim), nn.GELU(), nn.Linear(state_dim, state_dim), nn.GELU(),
                                  nn.Linear(state_dim, 15))
@@ -58,10 +75,10 @@ class FittedLine(nn.Module):
         self.register_buffer("error_start", torch.tensor(error_start), persistent=False)
 
     def _line(self, fit):
-        """A HitFit's lines (B, P, 5), ParticleHead's parameters, and their covariance (B, P, 5, 5) from the hit errors."""
+        """A HitFit's lines (B, P, 5) and their covariance (B, P, 5, 5) from the hit errors."""
         d0, z0, phi, theta, qop = fit.perigee()[..., :5].unbind(-1)
         sin, one = torch.sin(theta), torch.ones_like(theta)
-        derivatives = torch.diag_embed(torch.stack([one, one, one, one, 1 / sin], -1))      # charge / pT = q/p / sin(theta)
+        derivatives = torch.diag_embed(torch.stack([one, one, one, one, 1 / sin], -1))      # curvature = q/p / sin(theta)
         derivatives[..., 4, 3] = -qop * torch.cos(theta) / sin ** 2
         return (torch.stack([d0, z0, phi, theta, qop / sin], -1),
                 derivatives @ fit.covariance(torch.zeros_like(fit.n_hits), False) @ derivatives.mT)
@@ -84,17 +101,19 @@ class FittedLine(nn.Module):
 
         Returns out with, in float64, line (B, P, 5) and whiten (B, P, 5, 5) of the PV line, decay_line and decay_whiten of the decay
         line, and learned_error, decay_learned_error (B, P, 5), the errors added. Tracks without a fit (too few hits, or no usable
-        error matrix): line NaN, to which the TrackBuilder gives no weight.
+        error matrix), or corrected to a theta outside (0, pi): line NaN, to which the TrackBuilder gives no weight.
         """
         (line, covariance), (decay_line, decay_covariance) = self.fit(points, out["mask_probs"], padding_mask)
-        d0, z0, phi, theta, curvature = line.unbind(-1)
-        seen = torch.stack([torch.asinh(d0), torch.asinh(z0 / 10), torch.cos(phi), torch.sin(phi), theta, torch.asinh(curvature)], -1)
+        d0, z0, curvature = (torch.asinh(line[..., k] / scale) for k, scale in zip((0, 1, 4), self.input_scale, strict=True))
+        seen = torch.stack([d0, z0, torch.cos(line[..., 2]), torch.sin(line[..., 2]), line[..., 3], curvature], -1)
         state = self.norm(out["state"].detach())
         move, error, decay_error = self.mlp(torch.cat([state, seen.nan_to_num().to(state.dtype)], -1)).double().split(5, -1)
         error, decay_error = (self.error_start.double() * e.exp() for e in (error, decay_error))
         whiten, good = _whitening(covariance + torch.diag_embed(error ** 2))
         decay_whiten, decay_good = _whitening(decay_covariance + torch.diag_embed(decay_error ** 2))
-        return {**out, "line": (line + self.error_start.double() * move).masked_fill(~good.unsqueeze(-1), torch.nan),
+        line = line + self.error_start.double() * move
+        good = good & (line[..., 3] > 0) & (line[..., 3] < torch.pi)
+        return {**out, "line": line.masked_fill(~good.unsqueeze(-1), torch.nan),
                 "whiten": whiten, "learned_error": error,
                 "decay_line": decay_line.masked_fill(~decay_good.unsqueeze(-1), torch.nan),
                 "decay_whiten": decay_whiten, "decay_learned_error": decay_error}
