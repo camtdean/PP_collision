@@ -17,13 +17,14 @@ import sys
 
 import numpy as np
 import torch
+
+sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))        # fm4npp
+
 from particle_cached_dataset import ParticleCachedDataset, collate
 from particle_trainer import particle_batch_losses, particle_validation, train
 from torch.utils.data import DataLoader
 from vertexing.particlehead import ParticleHead
 from vertexing.particlescores import particle_summary
-
-sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))        # fm4npp
 
 
 def make_parser():
