@@ -81,10 +81,10 @@ def train(head, train_loader, val_loader, batch_losses, make_record, settings, o
 
 
 def _outputs(head, batch, pretrain):
-    """ParticleHead's output on a batch, with the batch's truths and mask, on the head's device."""
+    """ParticleHead's output on a batch, with the batch's truths (tensors) and mask, on the head's device."""
     device = next(head.parameters()).device
     points, mask, features, truths = batch
-    truths = [{key: value.to(device) if torch.is_tensor(value) else value for key, value in t.items()} for t in truths]
+    truths = [{key: torch.as_tensor(value, device=device) for key, value in t.items()} for t in truths]
     mask = mask.to(device)
     return head(points.to(device), features.to(device).float() if pretrain else None, mask, pretrain), truths, mask
 

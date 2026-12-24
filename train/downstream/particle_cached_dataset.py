@@ -75,9 +75,10 @@ def collate(batch):
     Pad a list of B items to the longest event's N hits.
 
     Returns: points (B, N, 4), padded with -100; mask (B, N) bool, the real hits; features (L, B, N, D), padded with 0;
-    truths, the B event_truth dicts with hits (P, N).
+    truths, the B event_truth dicts with hits (P, N), as NumPy arrays: a loader's worker opens a file for every tensor.
     """
     points, _, features = CachedCollator()([b[:3] for b in batch])
     n_hits = torch.tensor([len(b[0]) for b in batch])
     return points, torch.arange(points.size(1)) < n_hits[:, None], features, [
-        {**b[3], "hits": F.pad(b[3]["hits"], (0, points.size(1) - len(b[0])))} for b in batch]
+        {key: np.asarray(value) for key, value in {
+            **b[3], "hits": F.pad(b[3]["hits"], (0, points.size(1) - len(b[0])))}.items()} for b in batch]
