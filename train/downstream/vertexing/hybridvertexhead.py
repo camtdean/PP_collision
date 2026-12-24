@@ -148,7 +148,8 @@ class HybridVertexHead(nn.Module):
             dict (the PV: AMVF's first vertex; with find_secondary and refit_pv, refitted together with the SVs where
             the event has one, the SV outputs then from that refit and measured from the refitted PV; with a scorer
             there is no refit, and the SVs' fits use the track errors without its k):
-                vertex_estimate (B, 3), chi_square, fit_is_valid (B,), vertex_covariance (B, 3, 3),
+                vertex_estimate (B, 3), chi_square, fit_is_valid (B,), vertex_covariance (B, 3, 3) (without a scorer: x the calibration's
+                vertex_error_scale^2),
                 vertex_from_fallback (B,) found by a further search (the first kept none),
                 vertex_fallback_step (B,) which (0: the first, -1: none; PrimaryVertices.forward),
                 vertex_from_average (B,) the average of its tracks, with average_fallback; its quality:
@@ -267,7 +268,8 @@ class HybridVertexHead(nn.Module):
         return {
             "vertex_estimate": pv, "fit_is_valid": valid, "vertex_from_fallback": step > 0,
             "vertex_fallback_step": step,
-            "vertex_covariance": pv_state["covariance"][:, 0].masked_fill(~valid.view(-1, 1, 1), torch.nan),
+            "vertex_covariance": (pv_state["covariance"][:, 0] * (
+                1.0 if self.calibration is None or self.scorer is not None else self.calibration.vertex_error_scale ** 2)).masked_fill(~valid.view(-1, 1, 1), torch.nan),
             "chi_square": pv_state["chi2"][:, 0].masked_fill(~valid, torch.nan),
             "vertex_ndf": pv_state["ndf"][:, 0].masked_fill(~valid, torch.nan),
             "track_vertex_weight": weight.masked_fill(bad, 0.0), "vertex_n_tracks": (weight >= 0.5).sum(-1),

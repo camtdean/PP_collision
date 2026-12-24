@@ -18,7 +18,7 @@ TrackBuilder (tracks.py, with hitfit.py, acts.py, detector.py)
    │  §6  usable tracks and their weights
    ▼
 tracks corrected and scored, both optional (calibration.py, trackscorer.py)
-   │  §6.1  self-calibration: the beam line and the errors' scale
+   │  §6.1  self-calibration: the beam line and the errors' scales
    │  §6.2  track scorer: each track's score p and z0 error factor k
    ▼
 vertices (primaryvertex.py, secondaryvertex.py on vertexfit.py; helix geometry in helix_tools.py)
@@ -305,7 +305,7 @@ ACTS: none. Maths: —.
 
 ### 6.1 Self-calibration (`calibration`, off by default)
 
-Three numbers correct what the simulation gets wrong for all tracks alike: the beam line's shift
+Three numbers correct what is wrong for all tracks alike, and a fourth ($v$, below) the primary vertex's stated error: the beam line's shift
 $\boldsymbol{\delta} = (\delta_x, \delta_y)$ and one factor $s$ on all errors, relative to the simulation's. Every track is re-expressed at the shifted
 beam line (§7, the perigee at a point) and its covariance scaled:
 
@@ -314,7 +314,7 @@ $$
 C \leftarrow s^2\,J C J^T,\qquad \mathbf{b} \leftarrow \mathbf{b} + \boldsymbol{\delta} .
 $$
 
-This is not the beam spot of §10: it moves the line the tracks are measured from and pulls no vertex. The three numbers
+This is not the beam spot of §10: it moves the line the tracks are measured from and pulls no vertex. The numbers
 are measured on the tracks themselves, without truth and without retraining (`calibrate_vertices.py`).
 
 **Beam line.** Tracks from a beam at $\boldsymbol{\delta}$ have $d_0 = -\delta_x\sin\phi + \delta_y\cos\phi$ on average.
@@ -330,6 +330,11 @@ so a displaced track counts little. Its covariance is the sandwich $H^{-1}KH^{-1
 $\mathbf{k}_e = \sum_{i\in e}u_ir_i\mathbf{g}_i$ over the tracks of event $e$: right also when the stated errors are wrong,
 and when an event's tracks are off together. Fewer than 200 tracks or 50 events, or an error above 0.02 cm in $x$ or $y$ (all tracks in
 one direction), is refused.
+
+The tracks passed the cut $\lvert d_0\rvert < d_\text{max}$ (`valid_radius`) around the old beam line, which removes more of them on
+one side and pulls $\boldsymbol{\delta}$ towards 0. So the fit is repeated on the tracks with
+$\lvert r_i\rvert < d_\text{max} - \lvert\boldsymbol{\delta}\rvert$, a window around the last result that the cut leaves whole, until
+$\boldsymbol{\delta}$ changes by less than a tenth of its error (refused after 20 rounds).
 
 **Error scale.** Each event with at least 4 tracks is split at random into two halves, each fitted on its own (§15.2's
 single fit, all tracks of the half linked, a prior 10 cm wide in $z$). The pull
@@ -351,23 +356,31 @@ both measured the same way (`--reference`; without it $s = \hat s_\text{data}$).
 sees all tracks of the event, so the two halves would not be independent. One calibration serves every head. Fewer than 200
 usable splits are refused.
 
-**By gradient.** `calibration_losses` gives the same three numbers a loss each: $\ell$ (§15.2) of the $d_0$ at the shifted
-beam line, for $\boldsymbol{\delta}$ only, and $\ell$ of $z_1 - z_2$ with its $\sigma \times \hat s_\text{simulation}$, for $s$ only. The two values of $s$ agree for Gaussian pulls;
+**The vertex's stated error.** The cuts work best with track errors that are too large ($\times$ 2.5), which makes the stated error of
+the vertex too large as well. $v$ is the halves' spread with the tracks as calibrated, and only the reported covariance
+changes: $V_\text{PV} \leftarrow v^2 V_\text{PV}$. The vertices and the SVs stay as they are. A scorer's $k$ (§6.2) corrects the errors itself: with one, $v$ is not
+applied. With `--keep_track_errors` $s = 1$ and only
+$\boldsymbol{\delta}$ and $v$ are measured, so no simulation is needed.
+
+**By gradient.** `calibration_losses` gives $\boldsymbol{\delta}$ and $s$ a loss each: $\ell$ (§15.2) of the $d_0$ at the shifted
+beam line, in the same window, for $\boldsymbol{\delta}$ only, and $\ell$ of $z_1 - z_2$ with its $\sigma \times \hat s_\text{simulation}$, for $s$ only. The two values of $s$ agree for Gaussian pulls;
 far pulls raise the loss's more than the median's (10% of them 5 times wider: 1.23 against 1.10).
 
 **Limits.** The split cannot see what all tracks of an event share (a common $z$ shift, field distortions), and one
 factor cannot mend errors that are wrong by different factors for different tracks. On toy events $s$ comes out 3–4% too
 small, since each fit drops its least compatible tracks. The cut $\lvert d_0\rvert < 1$ cm is applied before the
-calibration: a beam off by several mm belongs in `beam_position`, with new tracks. Without
+calibration, and the tracks it lost do not come back: a beam off by several mm belongs in `beam_position`, with new tracks. $v$ misses the
+far outliers of whole events, so the vertex's error can still be too small. With track errors stated too small ($s = 1$ kept) both
+halves also drop good tracks, and $v$ corrects only a part: on toy events 2 times too small, $v$ = 1.6 where 2.1 is needed. Without
 a reference the errors shrink below those the SV cuts (§12) were tuned with ($\times$ 2.5), and more fake SVs pass.
 
 **Differs from ACTS:** ACTS's vertexing has no such step.
 
-**Sources** — Code: [calibration.py:Calibration](../train/downstream/vertexing/calibration.py#L22),
-[calibration.py:fit_beam](../train/downstream/vertexing/calibration.py#L95),
-[calibration.py:split_pulls](../train/downstream/vertexing/calibration.py#L135),
-[calibration.py:calibrate](../train/downstream/vertexing/calibration.py#L163),
-[calibration.py:calibration_losses](../train/downstream/vertexing/calibration.py#L205).
+**Sources** — Code: [calibration.py:Calibration](../train/downstream/vertexing/calibration.py#L23),
+[calibration.py:fit_beam](../train/downstream/vertexing/calibration.py#L102),
+[calibration.py:split_pulls](../train/downstream/vertexing/calibration.py#L159),
+[calibration.py:calibrate](../train/downstream/vertexing/calibration.py#L187),
+[calibration.py:calibration_losses](../train/downstream/vertexing/calibration.py#L238).
 ACTS: none. Maths: M-estimator and its sandwich covariance [13].
 
 ### 6.2 Track scorer (`scorer`, off by default)
@@ -404,7 +417,7 @@ with $k$, 0.68 without). A track in both a PV and an SV thus has two different $
 **Differs from ACTS:** ACTS has no learned track weights.
 
 **Sources** — Code: [trackscorer.py:TrackScorer](../train/downstream/vertexing/trackscorer.py#L11),
-[hybridvertexhead.py:HybridVertexHead.apply_scorer](../train/downstream/vertexing/hybridvertexhead.py#L178),
+[hybridvertexhead.py:HybridVertexHead.apply_scorer](../train/downstream/vertexing/hybridvertexhead.py#L179),
 [headinputs.py:pool_features](../train/downstream/vertexing/headinputs.py#L11).
 ACTS: none. Maths: —.
 
@@ -619,7 +632,7 @@ beam-spot constraint, as in ACTS's shipped AMVF: the prior is the seed with 1 cm
 [primaryvertex.py:PrimaryVertices._amvf](../train/downstream/vertexing/primaryvertex.py#L226),
 [primaryvertex.py:PrimaryVertices.forward](../train/downstream/vertexing/primaryvertex.py#L146) (fallback),
 [primaryvertex.py:PrimaryVertices._seed_and_prior](../train/downstream/vertexing/primaryvertex.py#L124) (beam spot),
-[primaryvertex.py:PrimaryVertices.average_vertices](../train/downstream/vertexing/primaryvertex.py#L189), [hybridvertexhead.py:HybridVertexHead._primary_outputs](../train/downstream/vertexing/hybridvertexhead.py#L256) (PV).
+[primaryvertex.py:PrimaryVertices.average_vertices](../train/downstream/vertexing/primaryvertex.py#L189), [hybridvertexhead.py:HybridVertexHead._primary_outputs](../train/downstream/vertexing/hybridvertexhead.py#L257) (PV).
 ACTS: [AdaptiveMultiVertexFinder.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/src/Vertexing/AdaptiveMultiVertexFinder.cpp)
 (`doSeeding`, `canRecoverFromNoCompatibleTracks`, `keepNewVertex`, `isMergedVertex`),
 [AdaptiveMultiVertexFinder.hpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/include/Acts/Vertexing/AdaptiveMultiVertexFinder.hpp),
@@ -723,7 +736,7 @@ so the PV stays as found and the SVs are measured from it.
 
 **Differs from ACTS / sPHENIX:** neither refits the PV with the SVs; this step is ours.
 
-**Sources** — Code: [hybridvertexhead.py:HybridVertexHead._find_secondary](../train/downstream/vertexing/hybridvertexhead.py#L219).
+**Sources** — Code: [hybridvertexhead.py:HybridVertexHead._find_secondary](../train/downstream/vertexing/hybridvertexhead.py#L220).
 ACTS: [AdaptiveMultiVertexFitter.cpp](https://github.com/acts-project/acts/blob/v48.2.0/Core/src/Vertexing/AdaptiveMultiVertexFitter.cpp)
 (the multi-vertex fit reused). Maths: [1].
 
