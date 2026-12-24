@@ -2,7 +2,7 @@
 trackformat.py: Tracks, the one format in which tracks go from any source to any vertex head (ACTS's perigee tracks).
 
 Kind: reconstruction. Takes a source's tracks (ParticleHead's output, or the TrackBuilder's); gives Tracks, which
-HybridVertexHead takes as they are.
+HybridVertexHead and TrackVertexHead take.
 
 Shapes: B events, T tracks, N hits.
 """
@@ -23,6 +23,8 @@ class Tracks(NamedTuple):
     beam: the beam line's x, y (cm); bz: the field (T) the tracks were made with.
     source: what made them, for messages.
     hits: (B, N, T) probability that the hit is the track's, or None; only for scoring, no vertex head may need it.
+    decay_parameters, decay_covariance: as parameters and covariance, a second line for vertices away from the beam line, not pulled
+        to it; None: the one line serves for both.
     """
     p_real: torch.Tensor
     parameters: torch.Tensor
@@ -31,6 +33,8 @@ class Tracks(NamedTuple):
     bz: float
     source: str
     hits: torch.Tensor | None = None
+    decay_parameters: torch.Tensor | None = None
+    decay_covariance: torch.Tensor | None = None
 
     def head_inputs(self):
         """HybridVertexHead.forward's arguments."""
@@ -45,18 +49,25 @@ def _with_time(parameters, covariance):
     return torch.cat([parameters, torch.zeros_like(parameters[..., :1])], -1), full
 
 
-def from_particle_head(out, beam, bz):
-    """ParticleHead's output as Tracks; beam (x, y) cm and bz T: those its true lines were made with."""
-    line = out["line"].double()
+def _from_line(line, whiten):
+    """Lines (B, T, 5) (cm, charge / pT) and their errors (particlehead.triangular) as Tracks' parameters and covariance."""
+    line = line.double()
     sin, one = torch.sin(line[..., 3]), torch.ones_like(line[..., 3])
     scale = torch.stack([MM_PER_CM * one, MM_PER_CM * one, one, one, sin], -1)          # q/p = q/pT x sin(theta)
     derivatives = torch.diag_embed(scale)
     derivatives[..., 4, 3] = line[..., 4] * torch.cos(line[..., 3])
     # covariance = root root^T; whiten is lower triangular
     root = derivatives @ torch.linalg.solve_triangular(
-        out["whiten"].double(), torch.eye(5, dtype=line.dtype, device=line.device), upper=False)
-    return Tracks(out["class_probs"][..., 1].double(), *_with_time(line * scale, root @ root.mT),
-                  tuple(map(float, beam)), float(bz), "particle head", out["mask_probs"])
+        whiten.double(), torch.eye(5, dtype=line.dtype, device=line.device), upper=False)
+    return _with_time(line * scale, root @ root.mT)
+
+
+def from_particle_head(out, beam, bz):
+    """ParticleHead's or FittedLine's output as Tracks (with FittedLine's decay lines); beam (x, y) cm and bz T: those its lines
+    were made with (FittedLine: CURVATURE_BZ)."""
+    decay = _from_line(out["decay_line"], out["decay_whiten"]) if "decay_line" in out else (None, None)
+    return Tracks(out["class_probs"][..., 1].double(), *_from_line(out["line"], out["whiten"]), tuple(map(float, beam)), float(bz),
+                  "particle head", out["mask_probs"], *decay)
 
 
 def from_track_builder(inputs, bz):

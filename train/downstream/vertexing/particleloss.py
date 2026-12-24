@@ -1,8 +1,8 @@
 """
-particleloss.py: ParticleHead's losses (particlehead.py; a downstream test): its slots matched to the true particles
-(particletruth.event_truth) and scored.
+particleloss.py: the losses of ParticleHead (particlehead.py; a downstream test) and TrackVertexHead (trackvertexhead.py;
+reconstruction): their slots matched to the true particles or vertices (particletruth.event_truth) and scored.
 
-Shapes: B events, N hits, P particle slots, T true particles.
+Shapes: B events, N hits, P particle slots, T true particles; vertex_losses: V vertex slots, T tracks.
 """
 import torch
 import torch.nn.functional as F
@@ -11,10 +11,14 @@ from scipy.optimize import linear_sum_assignment
 from torch.nn.utils.rnn import pad_sequence
 
 from .helix_tools import _wrap
+from .particletruth import KINDS
 from .trackloss import error_nll
+from .trackvertexhead import usable_tracks
 
 # the weights of particle_losses' terms, in the loss and in the matching
 PARTICLE_WEIGHTS = {"real": 1.0, "dice": 1.0, "focal": 30.0, "line_nll": 0.5, "line_l1": 0.2}
+# the same of vertex_losses' terms
+VERTEX_WEIGHTS = {"kind": 1.0, "member_dice": 2.0, "member_focal": 30.0, "start_l1": 0.2}
 
 
 def line_residual(line, true_line):
@@ -85,3 +89,49 @@ def particle_losses(out, truths, mask, weights=None, empty_weight=1.0, line_scal
                      * torch.where(real > 0, 1.0, empty_weight)).sum() / n,
             **{k: v[event, slot, true].sum() / n for k, v in pairs.items()},
             "line_nll": matrix_nll(residual[event, slot, true] / scale, out["whiten"][event, slot] * scale, dof, beta).sum() / n}, matches
+
+
+def vertex_losses(out, own, truths, tracks, weights=None, kind_weights=(1.0, 1.0, 3.0, 1.0, 1.0), start_scale=(1.0, 1.0, 1.0),
+                  start_l1_cap=10.0):
+    """
+    Args:
+        out: TrackVertexHead's output, or one of its aux_list; tracks: the Tracks it was made from.
+        own: (B, T) each track's true particle (particlescores.track_particle; -1: none); truths: B event_truth dicts.
+        weights: the terms' weights in the matching (None: VERTEX_WEIGHTS); the terms themselves are returned unweighted.
+        kind_weights: weight in the kind term of a slot by its true kind, in the order of KINDS.
+        start_scale: cm, the differences of the rough position (x, y, z) that count 1 in start_l1; start_l1_cap: most that one
+            coordinate can add to it.
+
+    Returns:
+        the terms, each a sum over the batch / its true vertices: kind (cross-entropy, all slots), and of the matched slots
+        member_dice (a true particle without a usable track counts as missed), member_focal (the usable tracks) and start_l1;
+        the matches (match), whose truth indices count an event's vertices with at least one track, in their order.
+    """
+    weights, used = VERTEX_WEIGHTS if weights is None else weights, usable_tracks(tracks)
+    targets, sizes, kinds, positions = [], [], [], []
+    for mine, use, truth in zip(own, used, truths, strict=True):
+        n = len(truth["vertex_kind"])
+        vertex = torch.cat([truth["particle_vertex"], truth["particle_vertex"].new_tensor([-1])])[mine]     # (own -1: the last)
+        target = (vertex == torch.arange(n, device=mine.device)[:, None]) & use
+        seen = target.any(-1)
+        targets.append(target[seen].to(out["members"].dtype))
+        sizes.append(truth["vertex_size"][seen])
+        kinds.append(truth["vertex_kind"][seen])
+        positions.append(truth["vertex_position"][seen])
+    n_true = [len(k) for k in kinds]
+    target, size, kind, position = (pad_sequence(v, batch_first=True) for v in (targets, sizes, kinds, positions))
+    members, log_kind = out["members"], F.log_softmax(out["kind"], -1)
+    distance = ((out["start"].unsqueeze(2) - position.to(members.dtype).unsqueeze(1)) / members.new_tensor(start_scale)).abs()
+    pairs = {"member_dice": 1 - (2 * members @ target.mT + 1e-6) / (members.sum(-1).unsqueeze(-1) + size.unsqueeze(1) + 1e-6),
+             # (an event without tracks has no vertices: any mask that is not empty)
+             "member_focal": batch_focal_loss(members, target, used | ~used.any(-1, keepdim=True)),
+             "start_l1": (distance / (1 + distance / start_l1_cap)).sum(-1)}                                    # each (B, V, T)
+    matches = match(sum(weights[k] * v for k, v in pairs.items())
+                    - weights["kind"] * log_kind.exp().gather(2, kind.unsqueeze(1).expand(-1, log_kind.shape[1], -1)), n_true)
+    event = torch.cat([torch.full_like(slot, b) for b, (slot, _) in enumerate(matches)])
+    slot, true = (torch.cat(index) for index in zip(*matches, strict=True))
+    slot_kind = torch.full(log_kind.shape[:2], KINDS.index("empty"), device=log_kind.device)
+    slot_kind[event, slot] = kind[event, true]
+    n = max(sum(n_true), 1)
+    return {"kind": F.nll_loss(log_kind.flatten(0, 1), slot_kind.flatten(), log_kind.new_tensor(kind_weights), reduction="sum") / n,
+            **{k: v[event, slot, true].sum() / n for k, v in pairs.items()}}, matches

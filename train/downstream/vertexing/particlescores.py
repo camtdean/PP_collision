@@ -1,19 +1,21 @@
 """
-particlescores.py: how well tracks find the true particles, and how good their z0 is.
+particlescores.py: how well tracks find the true particles, and how good their z0 is; and how well any vertex head's SVs find
+the true decays.
 
-Kind: the score of the particle head's downstream test; works for any track finder. Takes a track finder's output (with lines and
-errors where it has them) and the true particles (particletruth.event_truth); gives a record of plain arrays and its summary.
+Kind: the score of the particle head's downstream test, for any track finder, and of the reconstruction's SVs, for any vertex
+head. Takes their output and the truth (particletruth.event_truth); gives a record of plain arrays and its summary.
 
-Shapes: B events, N hits, P track slots, T true particles.
+Shapes: B events, N hits, P track slots, T true particles; sv_record: K SVs, T tracks.
 """
 import numpy as np
 import torch
 
 from .hitfit import assign_hits
 from .particletruth import KINDS
-from .scores import pull_spread
+from .scores import match_svs, pull_spread
 
 HIT_RANGES = ((3, 9), (10, 19), (20, None))         # particle_summary's ranges of the particles' hits, ends included
+PT_EDGES = (0.15, 0.25, 0.5)                        # GeV, between decay_summary's ranges of a decay's lowest pT
 
 
 def own_particle(out, truth, mask, threshold=0.5):
@@ -85,3 +87,88 @@ def particle_summary(record):
         f"tracks: purity {100 * purity:.1f}%, fakes per event {record['n_fake'].mean():.2f}",
         f"PV particles' |z0 error| of those found: median {at[0]}, 90% {at[1]}",
         f"PV particles' z0 pull spread: {spread:.3g} +- {error:.2g}"]
+
+
+def track_particle(hits, truths, mask):
+    """
+    Each track's true particle (B, T): the one with more than half of the track's hits; of several tracks of one particle only
+    the one with most of its hits. -1: none. The same rule for every source of tracks.
+
+    Args: hits (B, N, T) probability that the hit is the track's (each hit goes to its most probable track); truths: event_truth's
+    of each event; mask (B, N) bool, the real hits.
+    """
+    track, assigned = assign_hits(hits, mask)
+    own = torch.full((len(hits), hits.shape[-1]), -1, device=hits.device)
+    for b, truth in enumerate(truths):
+        if not len(truth["hits"]):
+            continue
+        n = truth["hits"].shape[1]
+        on = (track[b] == torch.arange(hits.shape[-1], device=hits.device)[:, None]) & assigned[b]
+        shared = on[:, :n].double() @ truth["hits"].double().mT                              # (T, particles)
+        shared = shared * (2 * shared > on.sum(-1, keepdim=True))
+        most, best = shared.max(0)                                                           # each particle's track
+        own[b, best[most > 0]] = most.nonzero().squeeze(1)
+    return own
+
+
+def sv_record(sv_members, sv_valid, sv_position, own, truths):
+    """
+    The SVs of a batch of B events against the true vertices, away from the PV, of two or more particles. An SV with one track is
+    neither real nor fake; one with more is real if it is the first to share two tracks with a true vertex of any kind
+    (scores.match_svs), else a fake.
+
+    Args: sv_members (B, K, T) bool each SV's tracks; sv_valid (B, K), those with one track included; sv_position (B, K, 3) cm;
+    own (B, T) track_particle's; truths: event_truth's (line: charge / pT in 1/GeV).
+
+    Returns, per event: n_decay (true decays, from the truth alone), n_decay_found, n_real, n_fake, n_single; per true decay:
+    decay_event, lowest_pt (GeV, of its particles), found, distance (cm, of the SV from it; NaN: not found, or no position).
+    """
+    a = lambda t: t.detach().cpu().numpy()  # noqa: E731
+    members, valid, position, own = a(sv_members), a(sv_valid), a(sv_position), a(own)
+    record = {key: [] for key in ("n_decay", "n_decay_found", "n_real", "n_fake", "n_single", "decay_event", "lowest_pt", "found", "distance")}
+    for b, truth in enumerate(truths):
+        vertex, kind, pt = a(truth["particle_vertex"]), a(truth["vertex_kind"]), 1 / np.abs(a(truth["line"])[:, 4])
+        true = np.nonzero((kind != KINDS.index("pv")) & (a(truth["vertex_size"]) >= 2))[0]
+        track_vertex = np.append(vertex, -2)[own[b]]                                         # (own -1: the last)
+        track_sv = np.where(track_vertex[:, None] == true, np.arange(len(true)), -1).max(-1, initial=-1)
+        n_members = members[b].sum(-1)
+        real, match = (v[0] for v in match_svs(valid[b][None], members[b][None], track_sv[None], len(true)))
+        distance, found = np.full(len(true), np.nan), np.zeros(len(true), bool)
+        found[match[real]] = True
+        distance[match[real]] = np.linalg.norm(position[b][real] - a(truth["vertex_position"])[true[match[real]]], axis=-1)
+        decay = kind[true] == KINDS.index("decay")
+        for key, value in {
+                "n_decay": [decay.sum()], "n_decay_found": [found[decay].sum()], "n_real": [real.sum()],
+                "n_fake": [(valid[b] & (n_members >= 2) & ~real).sum()], "n_single": [(valid[b] & (n_members == 1)).sum()],
+                "decay_event": np.full(decay.sum(), b), "lowest_pt": np.array([pt[vertex == v].min() for v in true[decay]], float),
+                "found": found[decay], "distance": distance[decay]}.items():
+            record[key].append(np.asarray(value))
+    return {key: np.concatenate(values) for key, values in record.items()}
+
+
+def concat_sv_records(records):
+    """The sv_records of successive batches as one."""
+    first = np.cumsum([0] + [len(r["n_decay"]) for r in records])
+    return {key: np.concatenate([r[key] + n if key == "decay_event" else r[key]
+                                 for r, n in zip(records, first, strict=False)]) for key in records[0]}
+
+
+def decay_summary(record, goal_pt=0.25, window=1.0):
+    """
+    The true decays of an sv_record by the lowest pT of their particles: {"goal": those from goal_pt (GeV) on, "slower": the rest,
+    "all", "by_pt": {range: ...}}, each {"decays", "found", "within": found and within window (cm) of the true position}.
+    """
+    pt, found, within = record["lowest_pt"], record["found"], record["distance"] < window
+    count = lambda at: {"decays": int(at.sum()), "found": int((at & found).sum()), "within": int((at & within).sum())}  # noqa: E731
+    edges = (0.0, *PT_EDGES, np.inf)
+    return {"goal": count(pt >= goal_pt), "slower": count(pt < goal_pt), "all": count(np.ones_like(found)),
+            "by_pt": {f"{low:g}-{high:g} GeV" if high < np.inf else f"{low:g}+ GeV": count((pt >= low) & (pt < high))
+                      for low, high in zip(edges[:-1], edges[1:], strict=True)}}
+
+
+def threshold_for_fakes(records_by_threshold, fakes_per_real):
+    """Of {threshold: sv_record} the threshold that finds most decays with at most fakes_per_real fakes per real SV (the higher one
+    of equals; inf: none)."""
+    allowed = [(r["n_decay_found"].sum(), threshold) for threshold, r in records_by_threshold.items()
+               if r["n_fake"].sum() <= fakes_per_real * r["n_real"].sum()]
+    return float(max(allowed)[1]) if allowed else float("inf")
