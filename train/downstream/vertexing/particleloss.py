@@ -30,13 +30,14 @@ def matrix_nll(residual, whiten, dof=4.0, beta=0.0):
 
     Args:
         dof: error_nll's degrees of freedom.
-        beta: each component is multiplied by its predicted variance (residual's units, no gradient) to this power: the
-            best residual and error matrix stay the same. 0: the plain likelihood, its gradient grows as 1 / error; 0.5: the
-            residual's gradient does not depend on the size of the error.
+        beta: each component is multiplied by its predicted variance (residual's units, no gradient) to this power, at most
+            by 1: the best residual and error matrix stay the same. 0: the plain likelihood, its gradient grows as 1 / error;
+            0.5: the residual's gradient does not depend on the size of an error below 1. Without the limit a few particles
+            with huge errors (electrons of some keV: charge / pT in the thousands) outweigh all others.
     """
     white = (whiten @ residual.unsqueeze(-1)).squeeze(-1)
     log_inverse = whiten.diagonal(dim1=-2, dim2=-1).log()
-    return ((-2 * beta * log_inverse).exp().detach() * (error_nll(white, torch.ones_like(white), dof) - log_inverse)).sum(-1)
+    return ((-2 * beta * log_inverse).exp().clamp(max=1).detach() * (error_nll(white, torch.ones_like(white), dof) - log_inverse)).sum(-1)
 
 
 def match(cost, n_true):
