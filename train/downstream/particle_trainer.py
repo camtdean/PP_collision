@@ -21,7 +21,7 @@ from vertexing.particlescores import particle_record
 
 def train(head, train_loader, val_loader, batch_losses, make_record, settings, out_dir):
     """
-    Trains head with AdamW: the gradient norm clipped, a step with a non-finite gradient skipped and counted; the learning rate
+    Trains head with AdamW: the gradient norm clipped, a step with a non-finite gradient skipped, counted and printed; the learning rate
     rises linearly over the warmup, then falls as a cosine to 0 at the last step.
 
     Args:
@@ -57,6 +57,8 @@ def train(head, train_loader, val_loader, batch_losses, make_record, settings, o
                 optimizer.step()
             else:
                 skipped += 1
+                print(f"epoch {epoch}, step {len(sums)} skipped: the gradient is not finite; loss terms not finite: "
+                      f"{', '.join(key for key, value in terms.items() if not torch.isfinite(value)) or 'none'}", flush=True)
             rate = schedule.get_last_lr()[0]
             schedule.step()
             sums.append({"loss": loss.detach(), **terms})

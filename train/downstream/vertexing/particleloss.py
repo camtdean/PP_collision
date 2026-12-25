@@ -58,7 +58,8 @@ def particle_losses(out, truths, mask, weights=None, empty_weight=1.0, line_scal
                     line_l1_cap=3.0, dof=4.0, beta=0.5):
     """
     Args:
-        out: ParticleHead's output, or one of its aux_list; truths: B event_truth dicts (hits (T, N) and line); mask (B, N) bool.
+        out: ParticleHead's output, or one of its aux_list; truths: B event_truth dicts (hits (T, N) and line; a particle whose
+            line is not finite counts in all terms but the line's two); mask (B, N) bool.
         weights: the terms' weights in the matching (None: PARTICLE_WEIGHTS); the terms themselves are returned unweighted.
         empty_weight: weight in the real term of a slot without a particle, against 1 with one (1: P(real) is a probability).
         line_scale: the line's differences (cm, cm, rad, rad, 1/GeV) that count 1 in line_l1; line_nll's units.
@@ -74,12 +75,13 @@ def particle_losses(out, truths, mask, weights=None, empty_weight=1.0, line_scal
     p_real = out["class_probs"][..., 1]
     weights, n_true = PARTICLE_WEIGHTS if weights is None else weights, [len(t["line"]) for t in truths]
     hits, line = (pad_sequence([t[k] for t in truths], batch_first=True).to(out["line"].dtype) for k in ("hits", "line"))
-    residual = line_residual(out["line"].unsqueeze(2), line.unsqueeze(1))                               # (B, P, T, 5)
+    has_line = torch.isfinite(line).all(-1)                                                             # (B, T)
+    residual = line_residual(out["line"].unsqueeze(2), line.masked_fill(~has_line.unsqueeze(-1), 0.0).unsqueeze(1))      # (B, P, T, 5)
     scale = residual.new_tensor(line_scale)
     distance = (residual / scale).abs()
     pairs = {"dice": batch_dice_loss(out["mask_probs"].transpose(1, 2), hits, mask),                          # each (B, P, T)
              "focal": batch_focal_loss(out["mask_probs"].transpose(1, 2), hits, mask),
-             "line_l1": (distance / (1 + distance / line_l1_cap)).sum(-1)}
+             "line_l1": (distance / (1 + distance / line_l1_cap)).sum(-1) * has_line.unsqueeze(1)}
     matches = match(sum(weights[k] * v for k, v in pairs.items()) - weights["real"] * p_real.unsqueeze(-1), n_true)
     event = torch.cat([torch.full_like(slot, b) for b, (slot, _) in enumerate(matches)])
     slot, true = (torch.cat(index) for index in zip(*matches, strict=True))
@@ -88,7 +90,8 @@ def particle_losses(out, truths, mask, weights=None, empty_weight=1.0, line_scal
     return {"real": (F.binary_cross_entropy(p_real, real, reduction="none")
                      * torch.where(real > 0, 1.0, empty_weight)).sum() / n,
             **{k: v[event, slot, true].sum() / n for k, v in pairs.items()},
-            "line_nll": matrix_nll(residual[event, slot, true] / scale, out["whiten"][event, slot] * scale, dof, beta).sum() / n}, matches
+            "line_nll": (matrix_nll(residual[event, slot, true] / scale, out["whiten"][event, slot] * scale, dof, beta)
+                         * has_line[event, true]).sum() / n}, matches
 
 
 def vertex_losses(out, own, truths, tracks, weights=None, kind_weights=(1.0, 1.0, 3.0, 1.0, 1.0), start_scale=(1.0, 1.0, 1.0),
