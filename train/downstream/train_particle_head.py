@@ -22,7 +22,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "
 
 from particle_cached_dataset import ParticleCachedDataset, collate
 from particle_trainer import particle_batch_losses, particle_validation, train
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, RandomSampler
 from vertexing.particlehead import ParticleHead
 from vertexing.particlescores import particle_summary
 
@@ -51,7 +51,8 @@ def make_parser():
     parser = argparse.ArgumentParser(description="Train the particle head on stored backbone features")
     add_data_arguments(parser)
     add = parser.add_argument
-    add("--out_dir", required=True, help="new folder for the log, checkpoint and record")
+    add("--out_dir", required=True, help="folder for the log, checkpoint and record: new, or with --resume")
+    add("--resume", action="store_true", help="go on with the interrupted training in --out_dir, with the same options")
     add("--no_backbone", action="store_true", help="from the hits' coordinates alone; the features are not read")
     add("--use_points", action="store_true", help="the hits' coordinates besides the features")
     add("--track_finder", default=None, help="checkpoint of a trained track finder to start from (default: random weights)")
@@ -102,8 +103,10 @@ def make_loader(args, cache, data_root, split, wanted, features=True):
     if len(dataset) < n_events:
         raise ValueError(f"{cache} and its data hold {len(dataset)} events, not the {n_events} asked for")
     dataset.load(args.num_workers)
-    return DataLoader(dataset, args.batch_size, shuffle=split == "pretrain", num_workers=args.num_workers,
-                      collate_fn=collate, generator=torch.Generator().manual_seed(args.seed),
+    generator = lambda: torch.Generator().manual_seed(args.seed)  # noqa: E731
+    # the sampler's own generator: train can resume the order (starting the workers draws from the loader's)
+    return DataLoader(dataset, args.batch_size, sampler=RandomSampler(dataset, generator=generator()) if split == "pretrain" else None,
+                      num_workers=args.num_workers, collate_fn=collate, generator=generator(),
                       persistent_workers=split == "pretrain" and args.num_workers > 0)
 
 
@@ -146,7 +149,8 @@ def main(args):
     pretrain = not args.no_backbone
     row = train(head, training, validation, functools.partial(particle_batch_losses, pretrain=pretrain),
                 functools.partial(particle_validation, pretrain=pretrain),
-                {**vars(args), "head": head_settings(args, training.dataset), "cache": cache}, args.out_dir)
+                {**{key: value for key, value in vars(args).items() if key != "resume"}, "head": head_settings(args, training.dataset), "cache": cache}, args.out_dir,
+                resume=args.resume)
     with np.load(os.path.join(args.out_dir, "record.npz")) as record:
         print("\n".join(particle_summary(dict(record))))
     return row

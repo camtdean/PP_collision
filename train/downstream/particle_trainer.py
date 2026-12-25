@@ -19,7 +19,13 @@ from vertexing.particleloss import PARTICLE_WEIGHTS, particle_losses
 from vertexing.particlescores import particle_record
 
 
-def train(head, train_loader, val_loader, batch_losses, make_record, settings, out_dir):
+def _save(value, path):
+    """torch.save, an interruption leaves the old file whole."""
+    torch.save(value, path + ".part")
+    os.replace(path + ".part", path)
+
+
+def train(head, train_loader, val_loader, batch_losses, make_record, settings, out_dir, resume=False):
     """
     Trains head with AdamW: the gradient norm clipped, a step with a non-finite gradient skipped, counted and printed; the learning rate
     rises linearly over the warmup, then falls as a cosine to 0 at the last step.
@@ -32,21 +38,42 @@ def train(head, train_loader, val_loader, batch_losses, make_record, settings, o
             validations on all events; the last epoch's is one), quick_val_events (the first ones, in whole batches: the other
             epochs' validation); anything else in it is only stored.
         out_dir: gets settings.json, log.tsv (a row per epoch), and at each full validation, overwritten, record.npz and
-            checkpoint.pt (state_dict, settings, epoch).
+            checkpoint.pt (state_dict, settings, epoch); until the training ends also resume.pt, its state after the last epoch.
+        resume: go on after the last whole epoch of an interrupted training in out_dir, which must have the same settings; a new
+            training if out_dir has none. The same result as without the interruption if train_loader's sampler has a generator
+            of its own.
 
     Returns the last epoch's row of the log, a dict.
     """
     os.makedirs(out_dir, exist_ok=True)
-    checkpoint, log = (os.path.join(out_dir, name) for name in ("checkpoint.pt", "log.tsv"))
-    if os.path.exists(log):
-        raise FileExistsError(f"{log} exists: choose another folder")
+    checkpoint, log, state = (os.path.join(out_dir, name) for name in ("checkpoint.pt", "log.tsv", "resume.pt"))
+    saved = torch.load(state, map_location="cpu", weights_only=True) if resume and os.path.exists(state) else None
+    if saved is None and os.path.exists(log):
+        raise FileExistsError(f"{log} exists" + (" without a resume.pt: that training has ended" if resume else ": choose another folder"))
+    if saved and saved["settings"] != settings:
+        raise ValueError(f"the training in {out_dir} has other settings: " + ", ".join(sorted(
+            key for key in saved["settings"].keys() | settings.keys() if saved["settings"].get(key) != settings.get(key))))
     with open(os.path.join(out_dir, "settings.json"), "w") as f:
         json.dump(settings, f, indent=2)
     optimizer = torch.optim.AdamW(head.parameters(), lr=settings["max_lr"], weight_decay=settings["weight_decay"])
     warmup, steps = (settings[key] * len(train_loader) for key in ("warmup_epochs", "epochs"))
     schedule = LambdaLR(optimizer, lambda step: (step + 1) / warmup if step < warmup
                         else (1 + math.cos(math.pi * (step - warmup) / max(1, steps - warmup))) / 2)
-    for epoch in range(settings["epochs"]):
+    shuffle = getattr(getattr(train_loader, "sampler", None), "generator", None)
+    if saved:
+        head.load_state_dict(saved["state_dict"])
+        optimizer.load_state_dict(saved["optimizer"])
+        schedule.load_state_dict(saved["schedule"])
+        torch.set_rng_state(saved["random"])
+        torch.cuda.set_rng_state_all(saved["random_cuda"])
+        if shuffle is not None:
+            shuffle.set_state(saved["shuffle"])
+        with open(log) as f:
+            rows = f.readlines()[:saved["epoch"] + 2]           # an epoch logged but not saved is done again
+        with open(log, "w") as f:
+            f.writelines(rows)
+        print(f"resumed after epoch {saved['epoch']}", flush=True)
+    for epoch in range(saved["epoch"] + 1 if saved else 0, settings["epochs"]):
         start, sums, skipped = time.time(), [], 0
         head.train()
         for batch in train_loader:
@@ -58,7 +85,7 @@ def train(head, train_loader, val_loader, batch_losses, make_record, settings, o
             else:
                 skipped += 1
                 print(f"epoch {epoch}, step {len(sums)} skipped: the gradient is not finite; loss terms not finite: "
-                      f"{', '.join(key for key, value in terms.items() if not torch.isfinite(value)) or 'none'}", flush=True)
+                      f"{', '.join(key for key, value in terms.items() if not torch.isfinite(value).all()) or 'none'}", flush=True)
             rate = schedule.get_last_lr()[0]
             schedule.step()
             sums.append({"loss": loss.detach(), **terms})
@@ -77,8 +104,13 @@ def train(head, train_loader, val_loader, batch_losses, make_record, settings, o
         print(", ".join(f"{key} {value:.4g}" for key, value in row.items()), flush=True)
         if full:
             np.savez(os.path.join(out_dir, "record.npz"), **record)
-            torch.save({"state_dict": head.state_dict(), "settings": settings, "epoch": epoch}, checkpoint + ".part")
-            os.replace(checkpoint + ".part", checkpoint)            # an interruption leaves the old one whole
+            _save({"state_dict": head.state_dict(), "settings": settings, "epoch": epoch}, checkpoint)
+        if epoch < settings["epochs"] - 1:
+            _save({"state_dict": head.state_dict(), "optimizer": optimizer.state_dict(), "schedule": schedule.state_dict(),
+                   "random": torch.get_rng_state(), "random_cuda": torch.cuda.get_rng_state_all(),
+                   "shuffle": None if shuffle is None else shuffle.get_state(), "settings": settings, "epoch": epoch}, state)
+        elif os.path.exists(state):
+            os.remove(state)
     return row
 
 

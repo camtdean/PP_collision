@@ -19,7 +19,9 @@ def triangular(raw, scale):
     n = len(scale)
     row, column = torch.tril_indices(n, n, device=raw.device)
     matrix = raw.new_zeros(*raw.shape[:-1], n, n)
-    matrix[..., row, column] = torch.where(row == column, raw.exp(), raw)
+    diagonal = row == column
+    # (exp of the diagonal alone: above raw 88 it overflows, and the gradient of all would be NaN)
+    matrix[..., row, column] = torch.where(diagonal, raw.masked_fill(~diagonal, 0.0).exp(), raw)
     return matrix / scale
 
 
