@@ -49,6 +49,7 @@ def make_parser():
     add("--vertex_batch_size", type=int, default=32, help="events per batch of the vertex finder")
     add("--finder_min_pt", type=float, default=0.1, help="GeV, the vertex finder's track cut noise_pt_threshold")
     add("--finder_max_d0", type=float, default=30.0, help="cm, its track cut valid_radius")
+    add("--finder_error_scale", type=float, default=1.0, help="its factor on the tracks' errors; 1: FittedLine's own")
     add("--held_events", type=int, default=2000, help="training events held out to choose the cuts")
     add("--fakes_per_real", type=float, default=1.0, help="most fakes per real SV in each list, on the held-out events")
     add("--epochs", type=int, default=20)
@@ -76,7 +77,7 @@ def main(args):
         "width", "state_width", "n_networks")}}
     torch.manual_seed(args.seed)
     pair_head = PairVertexHead(conventional.vertex_fit, **pair_settings).to(args.device)
-    finder = {"min_pt": args.finder_min_pt, "max_d0": args.finder_max_d0}
+    finder = {"min_pt": args.finder_min_pt, "max_d0": args.finder_max_d0, "error_scale": args.finder_error_scale}
     find_pv = vertex_finder(args.detector, **finder, device=args.device)
 
     def pairs(some):

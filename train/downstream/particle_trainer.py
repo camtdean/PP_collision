@@ -38,7 +38,8 @@ def train(head, train_loader, val_loader, batch_losses, make_record, settings, o
             validations on all events; the last epoch's is one), quick_val_events (the first ones, in whole batches: the other
             epochs' validation); anything else in it is only stored.
         out_dir: gets settings.json, log.tsv (a row per epoch), and at each full validation, overwritten, record.npz and
-            checkpoint.pt (state_dict, settings, epoch); until the training ends also resume.pt, its state after the last epoch.
+            checkpoint.pt (state_dict, settings, epoch); until the training ends also resume.pt, its state after the last
+            epoch (-1: at the start).
         resume: go on after the last whole epoch of an interrupted training in out_dir, which must have the same settings; a new
             training if out_dir has none. The same result as without the interruption if train_loader's sampler has a generator
             of its own.
@@ -60,6 +61,11 @@ def train(head, train_loader, val_loader, batch_losses, make_record, settings, o
     schedule = LambdaLR(optimizer, lambda step: (step + 1) / warmup if step < warmup
                         else (1 + math.cos(math.pi * (step - warmup) / max(1, steps - warmup))) / 2)
     shuffle = getattr(getattr(train_loader, "sampler", None), "generator", None)
+
+    def save_state(epoch):
+        _save({"state_dict": head.state_dict(), "optimizer": optimizer.state_dict(), "schedule": schedule.state_dict(),
+               "random": torch.get_rng_state(), "random_cuda": torch.cuda.get_rng_state_all(),
+               "shuffle": None if shuffle is None else shuffle.get_state(), "settings": settings, "epoch": epoch}, state)
     if saved:
         head.load_state_dict(saved["state_dict"])
         optimizer.load_state_dict(saved["optimizer"])
@@ -68,11 +74,13 @@ def train(head, train_loader, val_loader, batch_losses, make_record, settings, o
         torch.cuda.set_rng_state_all(saved["random_cuda"])
         if shuffle is not None:
             shuffle.set_state(saved["shuffle"])
-        with open(log) as f:
-            rows = f.readlines()[:saved["epoch"] + 2]           # an epoch logged but not saved is done again
-        with open(log, "w") as f:
-            f.writelines(rows)
-        print(f"resumed after epoch {saved['epoch']}", flush=True)
+        if os.path.exists(log):                                 # an epoch logged but not saved is done again
+            with open(log) as f, open(log + ".part", "w") as kept:
+                kept.writelines(f.readlines()[:saved["epoch"] + 2 if saved["epoch"] >= 0 else 0])
+            os.replace(log + ".part", log)                      # an interruption leaves the old one whole
+        print(f"resumed after epoch {saved['epoch']}" if saved["epoch"] >= 0 else "resumed from the start", flush=True)
+    else:
+        save_state(-1)
     for epoch in range(saved["epoch"] + 1 if saved else 0, settings["epochs"]):
         start, sums, skipped = time.time(), [], 0
         head.train()
@@ -106,10 +114,8 @@ def train(head, train_loader, val_loader, batch_losses, make_record, settings, o
             np.savez(os.path.join(out_dir, "record.npz"), **record)
             _save({"state_dict": head.state_dict(), "settings": settings, "epoch": epoch}, checkpoint)
         if epoch < settings["epochs"] - 1:
-            _save({"state_dict": head.state_dict(), "optimizer": optimizer.state_dict(), "schedule": schedule.state_dict(),
-                   "random": torch.get_rng_state(), "random_cuda": torch.cuda.get_rng_state_all(),
-                   "shuffle": None if shuffle is None else shuffle.get_state(), "settings": settings, "epoch": epoch}, state)
-        elif os.path.exists(state):
+            save_state(epoch)
+        else:
             os.remove(state)
     return row
 

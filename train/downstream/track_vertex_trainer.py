@@ -180,12 +180,14 @@ def vertex_validation(head, batches):
                     "val_fakes_per_real": share(record["n_fake"].sum(), record["n_real"].sum())}
 
 
-def vertex_finder(detector_file, min_pt=None, max_d0=None, find_secondary=False, device="cpu"):
+def vertex_finder(detector_file, min_pt=None, max_d0=None, error_scale=None, find_secondary=False, device="cpu"):
     """
     B's vertex finder (HybridVertexHead, nothing trained) of a detector file as a function of Tracks -> its outputs, in the field the
-    tracks were made with. min_pt: GeV at the file's field, applied as the same cut in radius; max_d0: cm; None: the file's.
+    tracks were made with. min_pt: GeV at the file's field, applied as the same cut in radius; max_d0: cm; error_scale:
+    factor on the tracks' errors (track_error_scale); None: the file's.
     """
-    cuts = {key: value for key, value in (("noise_pt_threshold", min_pt), ("valid_radius", max_d0)) if value is not None}
+    cuts = {key: value for key, value in (
+        ("noise_pt_threshold", min_pt), ("valid_radius", max_d0), ("track_error_scale", error_scale)) if value is not None}
     head = load_head(detector_file, field_map=None, find_secondary=find_secondary, **cuts).to(device)
     pt_per_tesla = head.tracks.noise_pt_threshold / abs(head.tracks.detector.Bz)
 
