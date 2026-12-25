@@ -1,19 +1,22 @@
 """
 track_vertex_trainer.py: what particle_trainer.train needs for FittedLine, TrackVertexHead and PairVertexHead: a frozen particle
-head's events stored in memory (store_events), their batches, losses and validations, and loading the checkpoints.
+head's events stored in memory (store_events, make_tracks), their batches, losses and validations, and loading the checkpoints.
 
 Kind: the training of the reconstruction. Truth is used for training and scores only.
 
 Shapes: B events, T tracks, P pairs of tracks, E the particle head's width.
 """
 import math
+import os
 
 import numpy as np
 import torch
 import torch.nn.functional as F
-from particle_trainer import _outputs
+from particle_trainer import _outputs, load_particle_head, train
+from score_vertices import load_head
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import BatchSampler, DataLoader, Dataset, RandomSampler, SequentialSampler
+from train_particle_head import make_loaders
 from vertexing.fittedline import CURVATURE_BZ, FittedLine, curvature_line
 from vertexing.pairvertex import PairVertexHead
 from vertexing.particleloss import VERTEX_WEIGHTS, line_residual, matrix_nll, particle_losses, vertex_losses
@@ -177,13 +180,27 @@ def vertex_validation(head, batches):
                     "val_fakes_per_real": share(record["n_fake"].sum(), record["n_real"].sum())}
 
 
+def vertex_finder(detector_file, min_pt=None, max_d0=None, find_secondary=False, device="cpu"):
+    """
+    B's vertex finder (HybridVertexHead, nothing trained) of a detector file as a function of Tracks -> its outputs, in the field the
+    tracks were made with. min_pt: GeV at the file's field, applied as the same cut in radius; max_d0: cm; None: the file's.
+    """
+    cuts = {key: value for key, value in (("noise_pt_threshold", min_pt), ("valid_radius", max_d0)) if value is not None}
+    head = load_head(detector_file, field_map=None, find_secondary=find_secondary, **cuts).to(device)
+    pt_per_tesla = head.tracks.noise_pt_threshold / head.tracks.detector.Bz
+
+    def find(tracks):
+        head.tracks.detector.Bz, head.tracks.noise_pt_threshold = tracks.bz, pt_per_tesla * tracks.bz
+        return head(**tracks.head_inputs())
+    return find
+
+
 @torch.no_grad()
-def event_pairs(vertex_head, pair_head, loader):
-    """Of each of tracks_loader's batches (Tracks, own, truths, the vertex head's outputs, PairVertexHead.pairs from their PV)."""
+def event_pairs(find_pv, pair_head, loader):
+    """Of each of tracks_loader's batches (Tracks, own, truths, find_pv's outputs (vertex_finder), PairVertexHead.pairs from their PV)."""
     for batch in loader:
-        tracks, own, truths = _to(batch, vertex_head.position_scale.device)
-        out = vertex_head(tracks)
-        result = vertex_head.vertex_outputs(out, vertex_head.fitted_vertices(out, tracks), tracks)
+        tracks, own, truths = _to(batch, pair_head.value_mean.device)
+        result = find_pv(tracks)
         yield tracks, own, truths, result, pair_head.pairs(tracks, result["vertex_estimate"], result["vertex_covariance"])
 
 
@@ -224,7 +241,7 @@ def pair_loader(pair_head, stored, batch_size, seed):
         n_tracks += len(states[-1])
     rows, states = {key: torch.cat(value) for key, value in rows.items()}, torch.cat(states)
     if not len(rows["kind"]):
-        raise ValueError("no pairs to train on: the vertex head found no PV with tracks of both charges")
+        raise ValueError("no pairs to train on: the vertex finder found no PV with tracks of both charges")
     pair_head.set_scales(rows["values"], states)
     rows = _PairRows(rows, states)
     order = RandomSampler(rows, generator=torch.Generator().manual_seed(seed))
@@ -250,7 +267,7 @@ PAIR_LISTS = {"decays": True, "svs": False}         # by P(decay), by P(any kind
 
 
 def pair_outputs(pair_head, batch, decays, cut=None):
-    """The vertex head's outputs of one of event_pairs' batches with the pairs' SVs instead of its own (cut None: the head's own)."""
+    """The vertex finder's outputs of one of event_pairs' batches with the pairs' SVs instead of its own (cut None: the head's own)."""
     tracks, _, _, result, pairs = batch
     return {**result, **pair_head.vertex_outputs(pair_head(pairs, tracks), pairs, tracks, result["vertex_estimate"],
                                                  result["vertex_covariance"], decays=decays, cut=cut)}
@@ -285,6 +302,16 @@ def pair_validation(pair_head, batches, fakes_per_real=1.0, lowest=0.01):
     return records["decays"], numbers
 
 
+def frozen_particle_head(path, cache, device):
+    """The particle head of a checkpoint, frozen; ValueError if cache (cache_meta.json's) holds other features than it was trained on."""
+    head, settings = load_particle_head(path, device)
+    if settings.get("no_backbone"):
+        raise ValueError(f"{path} was trained without the backbone's features")
+    if different := [key for key in ("checkpoint", "layer_weights") if settings["cache"].get(key) != cache.get(key)]:
+        raise ValueError(f"the feature cache is not of the kind {path} was trained on: another {', '.join(different)}")
+    return head.requires_grad_(False)
+
+
 def load_fitted_line(path, detector, particle_head, device="cpu"):
     """The FittedLine of a checkpoint, for evaluation; ValueError unless it was trained on the particle head's checkpoint particle_head."""
     saved = torch.load(path, map_location=device, weights_only=True)
@@ -293,6 +320,48 @@ def load_fitted_line(path, detector, particle_head, device="cpu"):
     net = FittedLine(detector, **saved["settings"]["line"]).to(device).eval()
     net.load_state_dict(saved["state_dict"])
     return net.requires_grad_(False)
+
+
+def add_track_arguments(parser):
+    """The options of make_tracks but train_particle_head's (add_data_arguments)."""
+    add = parser.add_argument
+    add("--particle_head", required=True, help="the trained particle head's checkpoint")
+    add("--fitted_line", default=None, help="its trained FittedLine's checkpoint (default: trained here)")
+    add("--out_dir", required=True, help="new folder for the logs, checkpoints and records")
+    add("--batch_size", type=int, default=16, help="events per batch of the frozen particle head")
+    add("--line_epochs", type=int, default=25, help="FittedLine's epochs")
+    add("--line_batch_size", type=int, default=4096, help="tracks per step of FittedLine")
+    add("--line_max_lr", type=float, default=1e-3, help="FittedLine's highest learning rate")
+    add("--line_weight_decay", type=float, default=1e-2)
+    add("--clip_norm", type=float, default=1.0, help="largest gradient norm of every training")
+
+
+def make_tracks(args, detector):
+    """
+    A frozen particle head's tracks for add_track_arguments' options: its FittedLine, trained into args.out_dir/fitted_line where
+    none is given, store_events of the training and of the validation events, and the settings to save with what is trained on
+    them (the options, both checkpoints' paths and the cache).
+    """
+    args.particle_head = os.path.abspath(args.particle_head)
+    if os.path.exists(args.out_dir):
+        raise FileExistsError(f"{args.out_dir} exists: choose another folder")
+    training, validation, cache = make_loaders(args)
+    head = frozen_particle_head(args.particle_head, cache, args.device)
+    line_settings = {"state_dim": head.prototype_embed.weight.shape[1]}
+    torch.manual_seed(args.seed)
+    fitted_line = (FittedLine(detector, **line_settings).to(args.device) if args.fitted_line is None
+                   else load_fitted_line(args.fitted_line, detector, args.particle_head, args.device))
+    events, val_events = (store_events(head, fitted_line, loader, detector.Bz) for loader in (training, validation))
+    print(f"{len(events)} training and {len(val_events)} validation events, {sum(len(e['own']) for e in events)} training tracks", flush=True)
+    if args.fitted_line is None:
+        folder = os.path.join(args.out_dir, "fitted_line")
+        train(fitted_line, line_loader(events, args.line_batch_size, args.device, args.seed),
+              line_loader(val_events, args.line_batch_size, args.device), line_batch_losses, line_validation,
+              {**vars(args), "cache": cache, "line": line_settings, "epochs": args.line_epochs, "max_lr": args.line_max_lr,
+               "warmup_epochs": 0, "weight_decay": args.line_weight_decay, "full_val_every": 1}, folder)
+        args.fitted_line = os.path.join(folder, "checkpoint.pt")
+    args.fitted_line = os.path.abspath(args.fitted_line)
+    return fitted_line, events, val_events, {**vars(args), "cache": cache, "source": "particle head"}
 
 
 def load_vertex_head(path, vertex_fit, device="cpu"):
