@@ -96,8 +96,8 @@ class VertexFit(nn.Module):
         finite = seeds.nan_to_num()          # unused slots (NaN seeds) get finite stand-ins (weight 0)
         point = finite.unsqueeze(2)
         expand = lambda v: v.unsqueeze(1).expand(-1, seeds.shape[1], *v.shape[1:])  # noqa: E731
-        variance = seeds.new_tensor([self.initial_variance] * 3 if prior_variance is None else prior_variance).expand(
-            seeds.shape)
+        variance = torch.as_tensor([self.initial_variance] * 3 if prior_variance is None else prior_variance,
+                                   dtype=seeds.dtype, device=seeds.device).expand(seeds.shape)
         impact = _guarded_impact_with_jacobian if guarded else _impact_with_jacobian
         loc, axes, J = impact(expand(perigee), expand(bz), beam, point)
         A, B, q_minus_c, G = _linearise(expand(perigee), expand(cov), expand(bz), beam, point, transport)

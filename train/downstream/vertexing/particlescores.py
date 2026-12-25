@@ -111,7 +111,7 @@ def track_particle(hits, truths, mask):
     return own
 
 
-def _true_svs(truth, own):
+def true_svs(truth, own):
     """An event's true SVs, the indices (S,) of its vertices away from the PV with two or more particles, and each track's (T,), an
     index into them (-1: none); own (T,) track_particle's, an array."""
     kind, size, vertex = (truth[key].detach().cpu().numpy() for key in ("vertex_kind", "vertex_size", "particle_vertex"))
@@ -137,7 +137,7 @@ def sv_record(sv_members, sv_valid, sv_position, own, truths):
     record = {key: [] for key in ("n_decay", "n_decay_found", "n_real", "n_fake", "n_single", "decay_event", "lowest_pt", "found", "distance")}
     for b, truth in enumerate(truths):
         vertex, kind, pt = a(truth["particle_vertex"]), a(truth["vertex_kind"]), 1 / np.abs(a(truth["line"])[:, 4])
-        true, track_sv = _true_svs(truth, own[b])
+        true, track_sv = true_svs(truth, own[b])
         n_members = members[b].sum(-1)
         real, match = (v[0] for v in match_svs(valid[b][None], members[b][None], track_sv[None], len(true)))
         distance, found = np.full(len(true), np.nan), np.zeros(len(true), bool)
@@ -174,10 +174,37 @@ def threshold_for_fakes(records_by_threshold, fakes_per_real):
     return float(max(allowed)[1]) if allowed else float("inf")
 
 
+def _sv_valid(result):
+    """The SVs of a vertex head's outputs (B, K), those of one track included."""
+    return result["sv_is_valid"] | result["sv_single"] if "sv_single" in result else result["sv_is_valid"]
+
+
+def sv_matches(result, own, truths):
+    """PairVertexHead's SVs of a batch, one after another: sv_probability, whether real (sv_record's rule) and whether a real decay."""
+    valid, members, score = (value.cpu().numpy() for value in (_sv_valid(result), result["sv_track_mask"], result["sv_probability"]))
+    real, decay = np.zeros_like(valid), np.zeros_like(valid)
+    for b, truth in enumerate(truths):
+        true, track_sv = true_svs(truth, own[b].cpu().numpy())
+        match = match_svs(valid[b][None], members[b][None], track_sv[None], len(true))
+        real[b] = match[0][0]
+        decay[b, real[b]] = truth["vertex_kind"].cpu().numpy()[true[match[1][0][real[b]]]] == KINDS.index("decay")
+    return score[valid], real[valid], decay[valid]
+
+
+def cut_for_fakes(score, real, decay, fakes_per_real):
+    """The lowest score of the SVs (sv_matches) to keep so that they hold the most real decays with at most fakes_per_real fakes per
+    real SV; of equals the highest; inf: none."""
+    order = np.argsort(-score, kind="stable")
+    n_real, n_decay = np.cumsum(real[order]), np.cumsum(decay[order])
+    last = np.append(np.diff(score[order]) != 0, True)[:len(order)]                      # equal scores: all or none
+    allowed = np.nonzero((np.arange(1, len(order) + 1) - n_real <= fakes_per_real * n_real) & last)[0]
+    return float(score[order][allowed[np.argmax(n_decay[allowed])]]) if len(allowed) else float("inf")
+
+
 def vertex_record(result, own, truths):
     """A vertex head's outputs (HybridVertexHead.forward's keys, TrackVertexHead's sv_single counted too) on a batch: scores.event_record
     and sv_record in one record, for concat_records and paired. own (B, T) track_particle's; truths: event_truth's."""
-    svs = [_true_svs(truth, mine) for truth, mine in zip(truths, own.cpu().numpy(), strict=True)]
+    svs = [true_svs(truth, mine) for truth, mine in zip(truths, own.cpu().numpy(), strict=True)]
     position = np.full((len(truths), max((len(true) for true, _ in svs), default=0), 3), np.nan)
     pv = np.full((len(truths), 1, 3), np.nan)
     for b, (truth, (true, _)) in enumerate(zip(truths, svs, strict=True)):
@@ -185,9 +212,8 @@ def vertex_record(result, own, truths):
         if truth["has_pv"]:
             pv[b, 0] = truth["vertex_position"][0].cpu().numpy()
     truth = {"vertices": pv, "sv_position": position, "track_sv": np.stack([track_sv for _, track_sv in svs])}
-    valid = result["sv_is_valid"] | result["sv_single"] if "sv_single" in result else result["sv_is_valid"]
     return {**event_record(result, {key: torch.from_numpy(value) for key, value in truth.items()}),
-            **sv_record(result["sv_track_mask"], valid, result["sv_estimate"], own, truths)}
+            **sv_record(result["sv_track_mask"], _sv_valid(result), result["sv_estimate"], own, truths)}
 
 
 def vertex_summary(record, trained_on, scored_on, goal_pt=0.25, window=1.0):

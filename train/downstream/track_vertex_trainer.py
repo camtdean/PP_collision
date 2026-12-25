@@ -1,21 +1,24 @@
 """
-track_vertex_trainer.py: what particle_trainer.train needs for FittedLine and TrackVertexHead: a frozen particle head's events
-stored in memory (store_events), their batches, losses and validations, and loading the checkpoints.
+track_vertex_trainer.py: what particle_trainer.train needs for FittedLine, TrackVertexHead and PairVertexHead: a frozen particle
+head's events stored in memory (store_events), their batches, losses and validations, and loading the checkpoints.
 
 Kind: the training of the reconstruction. Truth is used for training and scores only.
 
-Shapes: B events, T tracks, E the particle head's width.
+Shapes: B events, T tracks, P pairs of tracks, E the particle head's width.
 """
 import math
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from particle_trainer import _outputs
 from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import BatchSampler, DataLoader, Dataset, RandomSampler, SequentialSampler
 from vertexing.fittedline import CURVATURE_BZ, FittedLine, curvature_line
+from vertexing.pairvertex import PairVertexHead
 from vertexing.particleloss import VERTEX_WEIGHTS, line_residual, matrix_nll, particle_losses, vertex_losses
-from vertexing.particlescores import decay_summary, track_particle, vertex_record
+from vertexing.particlescores import cut_for_fakes, decay_summary, sv_matches, track_particle, true_svs, vertex_record
+from vertexing.particletruth import KINDS
 from vertexing.scores import concat_records, score
 from vertexing.trackformat import Tracks, from_particle_head
 from vertexing.trackvertexhead import TrackVertexHead
@@ -117,7 +120,7 @@ def stored_tracks(events, fitted_line, beam, chunk=50_000):
     joined, parts = {key: torch.cat([e[key] for e in events]) for key in ("p_real", "state", *_FITS)}, []
     for first in range(0, len(joined["p_real"]), chunk):
         p_real, state, *fits = (value[first:first + chunk].to(device)[None] for value in joined.values())
-        tracks = from_particle_head({"class_probs": torch.stack([1 - p_real, p_real], -1), "mask_probs": None,
+        tracks = from_particle_head({"class_probs": torch.stack([1 - p_real, p_real], -1), "mask_probs": None, "state": state,
                                      **fitted_line.lines(state, fits[:2], fits[2:])}, beam, CURVATURE_BZ)
         parts.append({key: value[0].cpu() for key, value in tracks._asdict().items() if torch.is_tensor(value)})
     n_tracks = [len(e["own"]) for e in events]
@@ -174,6 +177,114 @@ def vertex_validation(head, batches):
                     "val_fakes_per_real": share(record["n_fake"].sum(), record["n_real"].sum())}
 
 
+@torch.no_grad()
+def event_pairs(vertex_head, pair_head, loader):
+    """Of each of tracks_loader's batches (Tracks, own, truths, the vertex head's outputs, PairVertexHead.pairs from their PV)."""
+    for batch in loader:
+        tracks, own, truths = _to(batch, vertex_head.position_scale.device)
+        out = vertex_head(tracks)
+        result = vertex_head.vertex_outputs(out, vertex_head.fitted_vertices(out, tracks), tracks)
+        yield tracks, own, truths, result, pair_head.pairs(tracks, result["vertex_estimate"], result["vertex_covariance"])
+
+
+def pair_kinds(pairs, own, truths):
+    """Each pair's true kind (P,), index into PAIR_KINDS: of the true SV both tracks (own (B, T)) come from."""
+    kinds = torch.zeros(len(pairs["event"]), dtype=torch.long, device=own.device)
+    for b, truth in enumerate(truths):
+        true, track_sv = (torch.from_numpy(value).to(own.device) for value in true_svs(truth, own[b].cpu().numpy()))
+        here = pairs["event"] == b
+        one, two = track_sv[pairs["tracks"][here]].unbind(-1)
+        kind = torch.cat([truth["vertex_kind"][true] - KINDS.index("pv"), true.new_zeros(1)])             # (-1: none, the last)
+        kinds[here] = kind[torch.where(one == two, one, -1)]
+    return kinds
+
+
+class _PairRows(_Rows):
+    """_Rows of pairs, with their tracks' states (P, 2, E) for the indices at (P, 2) into states."""
+
+    def __init__(self, rows, states):
+        super().__init__(rows)
+        self.states = states
+
+    def __getitem__(self, index):
+        rows = super().__getitem__(index)
+        return {**rows, "states": self.states[rows.pop("at")]}
+
+
+def pair_loader(pair_head, stored, batch_size, seed):
+    """Shuffled batches {values, kind, states} of all pairs of stored (event_pairs' batches); sets pair_head's scales from them."""
+    rows, states, n_tracks = {"values": [], "kind": [], "at": []}, [], 0
+    for tracks, own, truths, _, pairs in stored:
+        real = tracks.p_real > 0
+        number = (real.flatten().cumsum(0) - 1 + n_tracks).view(real.shape)
+        rows["values"].append(pairs["values"])
+        rows["kind"].append(pair_kinds(pairs, own, truths))
+        rows["at"].append(number[pairs["event"].unsqueeze(-1), pairs["tracks"]])
+        states.append(tracks.state[real].to(pairs["values"].dtype))
+        n_tracks += len(states[-1])
+    rows, states = {key: torch.cat(value) for key, value in rows.items()}, torch.cat(states)
+    if not len(rows["kind"]):
+        raise ValueError("no pairs to train on: the vertex head found no PV with tracks of both charges")
+    pair_head.set_scales(rows["values"], states)
+    rows = _PairRows(rows, states)
+    order = RandomSampler(rows, generator=torch.Generator().manual_seed(seed))
+    return DataLoader(rows, batch_size=None, sampler=BatchSampler(order, batch_size, drop_last=False))
+
+
+def pair_batch_losses(pair_head, batch):
+    """train's batch_losses for PairVertexHead: the cross-entropy of its networks, each trained on its own, summed."""
+    logits = pair_head.logits(batch["values"], batch["states"])
+    loss = F.cross_entropy(logits.flatten(0, 1), batch["kind"].repeat(len(logits))) * len(logits)
+    return loss, {}
+
+
+class StoredPairs(list):
+    """event_pairs' batches in memory, of batch_size events each, for train."""
+
+    def __init__(self, batches, batch_size):
+        super().__init__(batches)
+        self.batch_size = batch_size
+
+
+PAIR_LISTS = {"decays": True, "svs": False}         # by P(decay), by P(any kind but none): PairVertexHead.vertex_outputs' decays
+
+
+def pair_outputs(pair_head, batch, decays, cut=None):
+    """The vertex head's outputs of one of event_pairs' batches with the pairs' SVs instead of its own (cut None: the head's own)."""
+    tracks, _, _, result, pairs = batch
+    return {**result, **pair_head.vertex_outputs(pair_head(pairs, tracks), pairs, tracks, result["vertex_estimate"],
+                                                 result["vertex_covariance"], decays=decays, cut=cut)}
+
+
+@torch.no_grad()
+def pair_records(pair_head, batches):
+    """vertex_record of event_pairs' batches (a list) with the pairs' SVs at the head's own cuts, by list (PAIR_LISTS)."""
+    return {name: concat_records([vertex_record(pair_outputs(pair_head, batch, decays), *batch[1:3]) for batch in batches])
+            for name, decays in PAIR_LISTS.items()}
+
+
+@torch.no_grad()
+def pair_validation(pair_head, batches, fakes_per_real=1.0, lowest=0.01):
+    """
+    train's make_record for PairVertexHead, on events held out from its training: sets the head's cuts (at most fakes_per_real fakes
+    per real SV in each list; pairs with a score below lowest are not looked at). The record is that of the list of decays; for the
+    log the loss, the cuts and each list's shares of the goal decays found, and found within 1 cm.
+    """
+    batches, loss, n = list(batches), 0.0, 0
+    for tracks, own, truths, _, pairs in batches:
+        loss += F.nll_loss(pair_head(pairs, tracks).log(), pair_kinds(pairs, own, truths), reduction="sum").item()
+        n += len(pairs["event"])
+    for at, decays in enumerate(PAIR_LISTS.values()):
+        svs = [sv_matches(pair_outputs(pair_head, batch, decays, lowest), *batch[1:3]) for batch in batches]
+        pair_head.cuts[at] = cut_for_fakes(*(np.concatenate(part) for part in zip(*svs, strict=True)), fakes_per_real)
+    records, numbers = pair_records(pair_head, batches), {"val_events": sum(len(batch[2]) for batch in batches), "val_loss": loss / max(n, 1)}
+    for name, cut in zip(PAIR_LISTS, pair_head.cuts.tolist(), strict=True):
+        goal = decay_summary(records[name])["goal"]
+        numbers |= {f"val_{name}_cut": cut, **{f"val_{name}_{key}": goal[key] / goal["decays"] if goal["decays"] else math.nan
+                                             for key in ("found", "within")}}
+    return records["decays"], numbers
+
+
 def load_fitted_line(path, detector, particle_head, device="cpu"):
     """The FittedLine of a checkpoint, for evaluation; ValueError unless it was trained on the particle head's checkpoint particle_head."""
     saved = torch.load(path, map_location=device, weights_only=True)
@@ -190,3 +301,11 @@ def load_vertex_head(path, vertex_fit, device="cpu"):
     head = TrackVertexHead(vertex_fit, **saved["settings"]["vertex_head"]).to(device).eval()
     head.load_state_dict(saved["state_dict"])
     return head, saved["settings"]
+
+
+def load_pair_head(path, vertex_fit, device="cpu"):
+    """The PairVertexHead of a checkpoint, for evaluation, with the vertex fit vertex_fit, and the settings it was trained with."""
+    saved = torch.load(path, map_location=device, weights_only=True)
+    head = PairVertexHead(vertex_fit, **saved["settings"]["pair_head"]).to(device).eval()
+    head.load_state_dict(saved["state_dict"])
+    return head.requires_grad_(False), saved["settings"]

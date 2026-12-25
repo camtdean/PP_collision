@@ -8,7 +8,8 @@ train/downstream:
 
 Kind: the reconstruction's score. --tracks fitted: the tracks it was trained on (its particle head and FittedLine); builder: B's
 (the TrackBuilder on the same hits, through ACTS where the detector file has it). Writes learned_<tracks>.npz, finder_<tracks>.npz
-(particlescores.vertex_record) and summary_<tracks>.txt.
+(particlescores.vertex_record) and summary_<tracks>.txt. With --pair_head also PairVertexHead's two lists, at its own cuts, with the
+vertex head's PV: pair_decays_<tracks>.npz (by P(decay)) and pair_svs_<tracks>.npz (by P(any kind but none)).
 """
 import argparse
 import os
@@ -21,7 +22,7 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "
 
 from particle_trainer import _outputs
 from score_vertices import load_head
-from track_vertex_trainer import load_fitted_line, load_vertex_head
+from track_vertex_trainer import PAIR_LISTS, load_fitted_line, load_pair_head, load_vertex_head, pair_outputs
 from train_particle_head import add_data_arguments, make_loader, read_meta
 from train_track_vertex import frozen_particle_head
 from vertexing import HybridVertexHead
@@ -36,6 +37,7 @@ def make_parser():
     add_data_arguments(parser, training=False)
     add = parser.add_argument
     add("--vertex_head", required=True, help="the trained vertex head's checkpoint; it names its particle head and FittedLine")
+    add("--pair_head", default=None, help="the checkpoint of the pair step trained on it")
     add("--tracks", choices=("fitted", "builder"), default="fitted")
     add("--out_dir", required=True, help="folder for the records and summary")
     add("--batch_size", type=int, default=16, help="events per batch")
@@ -80,16 +82,21 @@ def make_source(args, settings):
 
 @torch.no_grad()
 def main(args):
-    """Scores with make_parser's options; returns the records {"learned", "finder"}."""
+    """Scores with make_parser's options; returns the records {"learned", "finder"} and, with a pair head, {"pair_decays", "pair_svs"}."""
     torch.backends.cuda.matmul.allow_tf32 = torch.backends.cudnn.allow_tf32 = False         # full fp32
-    files = {key: os.path.join(args.out_dir, f"{key}_{args.tracks}") for key in ("learned", "finder", "summary")}
+    files = {key: os.path.join(args.out_dir, f"{key}_{args.tracks}") for key in ("learned", "finder", "pair_decays", "pair_svs", "summary")}
     if os.path.exists(files["summary"] + ".txt"):
         raise FileExistsError(f"{files['summary']}.txt exists: choose another folder")
     vertex_fit = load_head(args.detector, field_map=None).vertex_fit
     vertex_head, settings = load_vertex_head(args.vertex_head, vertex_fit, args.device)
     head = frozen_particle_head(settings["particle_head"], read_meta(args.feature_cache_val), args.device)
+    if args.pair_head:
+        pair_head, pair_settings = load_pair_head(args.pair_head, vertex_fit, args.device)
+        if pair_settings["vertex_head"] != os.path.abspath(args.vertex_head):
+            raise ValueError(f"{args.pair_head} was trained on {pair_settings['vertex_head']}, not on {args.vertex_head}")
     source, name = make_source(args, settings)
     learned, finder = {threshold: [] for threshold in args.sv_thresholds}, []
+    pair_lists = {"pair_decays": [], "pair_svs": []} if args.pair_head else {}
     for batch in make_loader(args, args.feature_cache_val, args.data_root_val, "test", args.val_events):
         out, truths, mask = _outputs(head, batch, True)
         own = track_particle(out["mask_probs"], truths, mask)
@@ -99,19 +106,31 @@ def main(args):
         fits = vertex_head.fitted_vertices(vertices, tracks)
         for threshold, records in learned.items():
             records.append(vertex_record(vertex_head.vertex_outputs(vertices, fits, tracks, sv_threshold=threshold), own, truths))
+        if args.pair_head:
+            result, tracks = vertex_head.vertex_outputs(vertices, fits, tracks), tracks._replace(state=out["state"])
+            pairs = pair_head.pairs(tracks, result["vertex_estimate"], result["vertex_covariance"])
+            for key, decays in PAIR_LISTS.items():
+                pair_lists[f"pair_{key}"].append(vertex_record(
+                    pair_outputs(pair_head, (tracks, own, truths, result, pairs), decays), own, truths))
     learned, finder = {threshold: concat_records(records) for threshold, records in learned.items()}, concat_records(finder)
     threshold = threshold_for_fakes(learned, args.fakes_per_real)
     allowed = threshold in learned
-    records = {"learned": learned[threshold if allowed else max(learned)], "finder": finder}
+    records = {"learned": learned[threshold if allowed else max(learned)], "finder": finder,
+               **{key: concat_records(some) for key, some in pair_lists.items()}}
     share = lambda key: lambda r: decay_summary(r)["goal"][key] / max(decay_summary(r)["goal"]["decays"], 1)  # noqa: E731
-    differences = []
+    differences, compared = [], [("vertex head", "B's finder", finder, records["learned"])]
+    compared += [(name, other, records[theirs], records[key]) for key, name in (("pair_decays", "pair step's decays"), ("pair_svs", "pair step's SVs"))
+                 if key in records for other, theirs in (("B's finder", "finder"), ("vertex head", "learned"))]
     for label, statistic in (("S", lambda r: score(r)[0]), ("goal decays found", share("found")), ("found within 1 cm", share("within"))):
-        value, error = paired(finder, records["learned"], statistic)
-        differences.append(f"{label}, vertex head minus B's finder: {100 * value:+.1f} +- {100 * error:.1f}%")
+        for new, other, theirs, ours in compared:
+            value, error = paired(theirs, ours, statistic)
+            differences.append(f"{label}, {new} minus {other}: {100 * value:+.1f} +- {100 * error:.1f}%")
     text = "\n".join([
         "== vertex head, " + (f"sv_threshold {threshold:g}, chosen on these events for at most {args.fakes_per_real:g} fakes per real SV" if allowed
                              else f"sv_threshold {max(learned):g}: none has at most {args.fakes_per_real:g} fakes per real SV"),
         *vertex_summary(records["learned"], settings["source"], name),
+        *(line for key, label in (("pair_decays", "decays"), ("pair_svs", "all SVs")) if key in records for line in (
+            f"== pair step, list of {label}, its own cut", *vertex_summary(records[key], pair_settings["source"], name))),
         "== B's finder", *vertex_summary(finder, "nothing (not trained)", name), "== paired", *differences])
     os.makedirs(args.out_dir, exist_ok=True)
     for key, record in records.items():

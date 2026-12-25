@@ -25,6 +25,7 @@ class Tracks(NamedTuple):
     hits: (B, N, T) probability that the hit is the track's, or None; only for scoring, no vertex head may need it.
     decay_parameters, decay_covariance: as parameters and covariance, a second line for vertices away from the beam line, not pulled
         to it; None: the one line serves for both.
+    state: (B, T, E) the particle head's track states, or None.
     """
     p_real: torch.Tensor
     parameters: torch.Tensor
@@ -35,6 +36,7 @@ class Tracks(NamedTuple):
     hits: torch.Tensor | None = None
     decay_parameters: torch.Tensor | None = None
     decay_covariance: torch.Tensor | None = None
+    state: torch.Tensor | None = None
 
     def head_inputs(self):
         """HybridVertexHead.forward's arguments."""
@@ -67,7 +69,7 @@ def from_particle_head(out, beam, bz):
     were made with (FittedLine: CURVATURE_BZ)."""
     decay = _from_line(out["decay_line"], out["decay_whiten"]) if "decay_line" in out else (None, None)
     return Tracks(out["class_probs"][..., 1].double(), *_from_line(out["line"], out["whiten"]), tuple(map(float, beam)), float(bz),
-                  "particle head", out["mask_probs"], *decay)
+                  "particle head", out["mask_probs"], *decay, out.get("state"))
 
 
 def from_track_builder(inputs, bz):
