@@ -88,12 +88,13 @@ class PairVertexHead(nn.Module):
         charge, pv = given["perigee"][..., 4], pv.to(given["perigee"].dtype)
         event, *index = ((used & (charge > 0)).unsqueeze(2) & (used & (charge < 0)).unsqueeze(1)).nonzero(as_tuple=True)
         index = torch.stack(index, -1)
-        variance = pv_covariance.to(pv.dtype).diagonal(dim1=-2, dim2=-1).clamp(min=self.min_pv_sigma ** 2)
+        pv_covariance = pv_covariance.to(pv.dtype)
+        pv_covariance = pv_covariance + torch.diag_embed((self.min_pv_sigma ** 2 - pv_covariance.diagonal(dim1=-2, dim2=-1)).clamp(min=0))
         n_used = used.sum(-1).to(pv.dtype)
         parts = [(event[:0], index[:0], self.value_mean.new_zeros(0, len(VALUES)), pv[:0], pv.new_zeros(0, 3, 3))]
         for at, two in zip(event.split(chunk), index.split(chunk), strict=True) if len(event) else ():
             pair = {key: value if key == "beam" else value[at.unsqueeze(-1), two] for key, value in given.items()}
-            values, position, covariance, ok = self._fit_pairs(pair, pv[at], variance[at], tracks.bz)
+            values, position, covariance, ok = self._fit_pairs(pair, pv[at], pv_covariance[at], tracks.bz)
             values = torch.cat([values, tracks.p_real[at.unsqueeze(-1), two], n_used[at].unsqueeze(-1)], -1).to(self.value_mean.dtype)
             parts.append((at[ok], two[ok], values[ok], position[ok], covariance[ok]))
         return dict(zip(("event", "tracks", "values", "position", "covariance"), (torch.cat(part) for part in zip(*parts, strict=True)),
@@ -108,7 +109,7 @@ class PairVertexHead(nn.Module):
         near = torch.isfinite(crossings).all(-1) & ((crossings[..., :2] - pair["beam"]).norm(dim=-1) < self.max_radius)
         return torch.cat([torch.where((meet.unsqueeze(-1) & near).unsqueeze(-1), crossings, pv.unsqueeze(1)), pv.unsqueeze(1)], 1)
 
-    def _fit_pairs(self, pair, pv, pv_variance, bz):
+    def _fit_pairs(self, pair, pv, pv_covariance, bz):
         """VALUES but the last three, position, covariance and whether there is a fit, of pairs (the tracks dict of (P, 2)) in the field bz."""
         fit, starts, n = self.open_fit, self._starts(pair, pv), len(pv)
         both = torch.ones(n, starts.shape[1], 2, dtype=pv.dtype, device=pv.device)
@@ -122,12 +123,13 @@ class PairVertexHead(nn.Module):
         momenta = [take(self.secondary._vertex_momentum(state, one.expand(both.shape))) for one in (first, ~first)]
         chi2, position, covariance = take(state["chi2"]), take(state["position"]), take(state["covariance"])
 
-        at_pv = fit.new_vertices(pv.unsqueeze(1), both[:, :1], pair, guarded=True, prior_variance=pv_variance.unsqueeze(1))
-        pv_chi2, *track_chi2 = (fit._kalman(at_pv, both[:, :1] * one)[2][:, 0] for one in (first | True, first, ~first))
+        at_pv = fit.new_vertices(pv.unsqueeze(1), both[:, :1], pair, guarded=True)
+        pv_info = torch.linalg.inv(pv_covariance).unsqueeze(1)
+        pv_chi2, *track_chi2 = (fit._kalman(at_pv, both[:, :1] * one, pv_info)[2][:, 0] for one in (first | True, first, ~first))
         flight, total = position - pv, momenta[0] + momenta[1]
         length = flight.norm(dim=-1).clamp(min=1e-6)
         along = flight / length.unsqueeze(-1)
-        error = (along.unsqueeze(-2) @ (covariance + torch.diag_embed(pv_variance)) @ along.unsqueeze(-1)).squeeze(-1).squeeze(-1).sqrt()
+        error = (along.unsqueeze(-2) @ (covariance + pv_covariance) @ along.unsqueeze(-1)).squeeze(-1).squeeze(-1).sqrt()
         radius = [p[:, :2].norm(dim=-1) / (K_CM * abs(bz)) for p in momenta]
         gain = pv_chi2 - chi2
         values = torch.stack([

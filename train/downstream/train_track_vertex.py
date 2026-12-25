@@ -47,6 +47,7 @@ def make_parser():
     add("--num_layers", type=int, default=3, help="its refinement layers")
     add("--n_slots", type=int, default=40, help="most vertices of an event")
     add("--dropout", type=float, default=0.0)
+    add("--no_states", action="store_true", help="the vertex head sees the tracks' lines only, not the particle head's states")
     add("--full_val_every", type=int, default=10, help="the vertex head's epochs between validations on all events")
     add("--quick_val_events", type=int, default=500, help="events of the other epochs' validation")
     return parser
@@ -61,6 +62,7 @@ def main(args):
     fitted_line, events, val_events, settings = make_tracks(args, detector)
     torch.manual_seed(args.seed)
     vertex_settings = {key: getattr(args, key) for key in ("embed_dim", "num_layers", "n_slots", "dropout")}
+    vertex_settings["state_dim"] = 0 if args.no_states else events[0]["state"].shape[-1]
     vertex_head = TrackVertexHead(conventional.vertex_fit, **vertex_settings).to(args.device)
     loaders = [tracks_loader(stored_tracks(some, fitted_line, beam), beam, args.vertex_batch_size, seed)
                for some, seed in ((events, args.seed), (val_events, None))]

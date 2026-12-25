@@ -52,12 +52,14 @@ class TrackVertexHead(nn.Module):
     """
     Vertex slots refined against an event's tracks; each slot gives a vertex's kind, its tracks and a rough position, from
     which the vertex fit finds the position and its error. The network and the decays use the tracks' decay lines, primary
-    vertices their PV lines. The network sees the curvature, not the field, and works relative to the beam line.
+    vertices their PV lines. The network sees the curvature, not the field, and works relative to the beam line; with state_dim also the
+    particle head's state of each track.
 
     Args:
         vertex_fit: VertexFit.
         embed_dim, num_heads, ffn_dim, num_layers, dropout: width E, attention heads, feed-forward width, refinement layers, dropout.
         n_slots: V, the most vertices of an event.
+        state_dim: width of Tracks.state, given to the network with each track's line (0: not used).
         position_scale: cm, multiplies the raw x, y, z of the rough position.
         input_scale: d0 (cm), z0 (cm) and curvature (1/cm) enter the network as asinh(value / this).
         error_scale: the five errors (cm, cm, rad, rad, 1/cm) enter as log(error / this).
@@ -71,7 +73,7 @@ class TrackVertexHead(nn.Module):
             gives the second, with vertex_fit's own, its start (large: no track is cut).
     """
 
-    def __init__(self, vertex_fit, embed_dim=128, n_slots=40, num_heads=4, ffn_dim=256, num_layers=3, dropout=0.0,
+    def __init__(self, vertex_fit, embed_dim=128, n_slots=40, num_heads=4, ffn_dim=256, num_layers=3, dropout=0.0, state_dim=0,
                  position_scale=(1.0, 1.0, 10.0), input_scale=(1.0, 10.0, 0.004), error_scale=(0.1, 0.1, 0.01, 0.01, 0.0002),
                  attn_mask_eps=1e-6, min_membership=0.5, pv_error_scale=2.5, pv_prior_sigma=(1.0, 1.0, 100.0),
                  decay_prior_sigma=100.0, decay_cut_off=1e6):
@@ -82,7 +84,8 @@ class TrackVertexHead(nn.Module):
         self.n_slots, self.num_heads, self.attn_mask_eps, self.min_membership = n_slots, num_heads, attn_mask_eps, min_membership
         self.input_scale, self.error_scale, self.pv_error_scale = input_scale, error_scale, pv_error_scale
         self.pv_prior_sigma, self.decay_prior_sigma = pv_prior_sigma, decay_prior_sigma
-        self.track_mlp = nn.Sequential(nn.Linear(_N_INPUTS, embed_dim), nn.GELU(), nn.Linear(embed_dim, embed_dim),
+        self.state_norm = nn.LayerNorm(state_dim) if state_dim else None
+        self.track_mlp = nn.Sequential(nn.Linear(_N_INPUTS + state_dim, embed_dim), nn.GELU(), nn.Linear(embed_dim, embed_dim),
                                        FFNBlock(embed_dim, ffn_dim), nn.LayerNorm(embed_dim))
         self.slot_embed, self.slot_pos_embed = nn.Embedding(n_slots, embed_dim), nn.Embedding(n_slots, embed_dim)
         self.layers = nn.ModuleList(RefinementLayer(embed_dim, num_heads, ffn_dim, dropout=dropout) for _ in range(num_layers))
@@ -120,7 +123,12 @@ class TrackVertexHead(nn.Module):
         the vertex's; start (B, V, 3) cm, the rough position; aux_list, before each refinement layer, the same three.
         """
         used, like = usable_tracks(tracks), self.position_scale
-        features = self.track_mlp(self._track_values(tracks).to(like.dtype))
+        values = self._track_values(tracks).to(like.dtype)
+        if self.state_norm is not None:
+            if tracks.state is None:
+                raise ValueError(f"the {tracks.source}'s tracks have no state")
+            values = torch.cat([values, self.state_norm(tracks.state.to(like.dtype))], -1)
+        features = self.track_mlp(values)
         weight, beam = (tracks.p_real * used).to(like.dtype), like.new_tensor([*tracks.beam, 0.0])
         seen = used | ~used.any(-1, keepdim=True)               # an event without tracks: its stand-ins, so attention stays finite
         slots, position = (e.weight.unsqueeze(1).expand(-1, len(used), -1) for e in (self.slot_embed, self.slot_pos_embed))

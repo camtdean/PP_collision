@@ -146,14 +146,15 @@ class VertexFit(nn.Module):
         for key, value in zip(_LINEARISATION, (A, B, q_minus_c, G, *_project(A, B, G)), strict=True):
             state[key] = state[key].index_put(at, value)
 
-    def _kalman(self, state, weight):
+    def _kalman(self, state, weight, prior_info=None):
         """
         The vertices (...) from their prior and the tracks with weights (..., T): ACTS's Kalman vertex update (all
-        tracks at once; the same as one by one): position, covariance, chi2 and ndf.
+        tracks at once; the same as one by one): position, covariance, chi2 and ndf. prior_info (..., 3, 3): the prior's
+        inverse covariance (None: of prior_variance).
         """
         A, G_B, AtG_B = state["A"], state["G_B"], state["AtG_B"]
         w = weight[..., None, None]
-        prior_info = torch.diag_embed(1 / state["prior_variance"])
+        prior_info = torch.diag_embed(1 / state["prior_variance"]) if prior_info is None else prior_info
         rhs = (prior_info @ state["prior"].unsqueeze(-1)).squeeze(-1) + (
             w.squeeze(-1) * (AtG_B @ state["q_minus_c"].unsqueeze(-1)).squeeze(-1)).sum(-2)
         covariance = torch.linalg.inv(prior_info + (w * AtG_B @ A).sum(-3))

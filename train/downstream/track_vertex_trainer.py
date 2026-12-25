@@ -187,10 +187,10 @@ def vertex_finder(detector_file, min_pt=None, max_d0=None, find_secondary=False,
     """
     cuts = {key: value for key, value in (("noise_pt_threshold", min_pt), ("valid_radius", max_d0)) if value is not None}
     head = load_head(detector_file, field_map=None, find_secondary=find_secondary, **cuts).to(device)
-    pt_per_tesla = head.tracks.noise_pt_threshold / head.tracks.detector.Bz
+    pt_per_tesla = head.tracks.noise_pt_threshold / abs(head.tracks.detector.Bz)
 
     def find(tracks):
-        head.tracks.detector.Bz, head.tracks.noise_pt_threshold = tracks.bz, pt_per_tesla * tracks.bz
+        head.tracks.detector.Bz, head.tracks.noise_pt_threshold = tracks.bz, pt_per_tesla * abs(tracks.bz)
         return head(**tracks.head_inputs())
     return find
 
