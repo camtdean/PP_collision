@@ -88,20 +88,23 @@ def read_meta(cache):
         return json.load(f)
 
 
-def make_loader(args, cache, data_root, split, wanted, features=True):
-    """The loader of a cache's first wanted events (None: all) with their truth, training events ("pretrain") shuffled by --seed."""
+def make_loader(args, cache, data_root, split, wanted, features=True, first=0, mother_codes=True):
+    """
+    The loader of wanted events (None: all) of a cache from event first on, with their truth, training events ("pretrain") shuffled
+    by --seed. mother_codes: ParticleCachedDataset's.
+    """
     import yaml
     with open(args.detector) as f:
         detector = yaml.safe_load(f)
     meta = read_meta(cache)
     args.config = args.config or meta["config"]
-    n_events = wanted or meta["n_events"]
+    n_events = wanted or meta["n_events"] - first
     dataset = ParticleCachedDataset(
-        cache, live_events(args, data_root or meta["data_root"], split, n_events), args.codes_root, split,
+        cache, live_events(args, data_root or meta["data_root"], split, first + n_events), args.codes_root, split,
         {"bz": detector["field"]["bz_tesla"], "beam": tuple(detector["beam_position_cm"]), "truth_radius": args.truth_radius},
-        features=features)
-    if len(dataset) < n_events:
-        raise ValueError(f"{cache} and its data hold {len(dataset)} events, not the {n_events} asked for")
+        features=features, first=first, mother_codes=mother_codes)
+    if first < 0 or not 0 < n_events <= len(dataset):
+        raise ValueError(f"{cache} and its data hold {len(dataset)} events from event {first} on, not the {n_events} asked for")
     dataset.load(args.num_workers)
     generator = lambda: torch.Generator().manual_seed(args.seed)  # noqa: E731
     # the sampler's own generator: train can resume the order (starting the workers draws from the loader's)

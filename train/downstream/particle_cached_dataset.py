@@ -27,13 +27,16 @@ class ParticleCachedDataset(Dataset):
         split: "pretrain" or "test", live's.
         truth_settings: event_truth's bz, beam, truth_radius and, optionally, its further arguments.
         features: False: they are never read, each event has zeros (1, N, 1) instead.
+        first: the first of the cached events used.
+        mother_codes: False: codes_root has no mid_target_<split>; event_truth gets 0 for all, so no vertex is a decay.
     """
 
-    def __init__(self, cache_dir, live, codes_root, split, truth_settings, features=True):
+    def __init__(self, cache_dir, live, codes_root, split, truth_settings, features=True, first=0, mother_codes=True):
         self.events, self.truth_settings, self.features = CachedVertexDataset(cache_dir, live), truth_settings, features
+        self.first = first
         self.loaded = None                      # load's: (points, seg_target, truth) per event
         self.codes = []
-        for name in ("seg", "pid", "mid"):
+        for name in ("seg", "pid", "mid")[:3 if mother_codes else 2]:
             path = os.path.join(codes_root, f"{name}_target_{split}")
             if not os.path.isdir(path):                                     # RaggedMmap would create it
                 raise FileNotFoundError(path)
@@ -42,7 +45,7 @@ class ParticleCachedDataset(Dataset):
                 raise ValueError(f"{path} holds {len(self.codes[-1])} events, fewer than the cached events need")
 
     def __len__(self):
-        return len(self.events)
+        return max(len(self.events) - self.first, 0)
 
     def load(self, num_workers=0):
         """Reads everything but the features into memory once, with num_workers processes: the live dataset is slow."""
@@ -54,19 +57,20 @@ class ParticleCachedDataset(Dataset):
 
     def __getitem__(self, i):
         points, target, truth = self._read(i) if self.loaded is None else self.loaded[i]
-        return points, target, self.events.cache[i][2] if self.features else torch.zeros(1, len(points), 1), truth
+        return points, target, self.events.cache[self.first + i][2] if self.features else torch.zeros(1, len(points), 1), truth
 
     def _read(self, i):
         """(points, seg_target, truth) of an event."""
+        i += self.first
         points, target, reg = self.events.without_features(i)
         stored = self.events.live.idxlist[i]
-        label, pid, mid = (np.asarray(c[stored]) for c in self.codes)
+        label, pid, *mid = (np.asarray(c[stored]) for c in self.codes)
         ids, inverse, n_hits = target.unique(return_inverse=True, return_counts=True)
         other_ids, first, other_n_hits = np.unique(label, return_index=True, return_counts=True)
         if not (np.array_equal(ids, other_ids) and np.array_equal(n_hits, other_n_hits)):
             raise ValueError(f"event {i} (stored event {stored}): its particles or their hit counts are not those of "
                              "the copy with particle codes")
-        pid, mid = (torch.from_numpy(c[first].astype(np.int64))[inverse] for c in (pid, mid))
+        pid, mid = (torch.from_numpy(c[first].astype(np.int64))[inverse] for c in (pid, mid[0] if mid else np.zeros_like(pid)))
         return points, target, event_truth(target, reg, pid, mid, torch.ones_like(target, dtype=torch.bool), **self.truth_settings)
 
 

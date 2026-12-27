@@ -9,7 +9,8 @@ train/downstream:
 Kind: the reconstruction's score. --tracks fitted: the tracks it was trained on (its particle head and FittedLine); builder: B's
 (the TrackBuilder on the same hits, through ACTS where the detector file has it). Writes the head's two lists, at its own cuts and
 with the PV it was trained with (vertex_finder), decays_<tracks>.npz (by P(decay)) and svs_<tracks>.npz (by P(any kind but none)),
-B's finder_<tracks>.npz (all particlescores.vertex_record) and summary_<tracks>.txt.
+B's finder_<tracks>.npz (all particlescores.vertex_record) and summary_<tracks>.txt. Data without mother codes (--no_mother_codes)
+score the PV only: the summary leaves out the SVs, and the records' SV entries count no decay.
 """
 import argparse
 import os
@@ -38,6 +39,8 @@ def make_parser():
     add("--pair_head", required=True, help="the trained pair step's checkpoint; it names its particle head and FittedLine")
     add("--tracks", choices=("fitted", "builder"), default="fitted")
     add("--out_dir", required=True, help="folder for the records and summary")
+    add("--first_event", type=int, default=0, help="first of the cache's events scored; --val_events counts from it")
+    add("--no_mother_codes", action="store_true", help="--codes_root has no mother codes (mid): score the PV only")
     add("--batch_size", type=int, default=16, help="events per batch")
     add("--finder_min_pt", type=float, default=None, help="GeV, B's track cut noise_pt_threshold (default: the detector file's)")
     add("--finder_max_d0", type=float, default=None, help="cm, B's track cut valid_radius (default: the detector file's)")
@@ -82,7 +85,9 @@ def main(args):
     find_pv = vertex_finder(args.detector, **settings["finder"], device=args.device)
     source, name = make_source(args, settings)
     records = {key: [] for key in (*PAIR_LISTS, "finder")}
-    for batch in make_loader(args, args.feature_cache_val, args.data_root_val, "test", args.val_events):
+    loader = make_loader(args, args.feature_cache_val, args.data_root_val, "test", args.val_events, first=args.first_event,
+                         mother_codes=not args.no_mother_codes)
+    for batch in loader:
         out, truths, mask = _outputs(head, batch, True)
         own = track_particle(out["mask_probs"], truths, mask)
         tracks, found = source(out, batch[0].to(mask.device), mask)
@@ -93,15 +98,20 @@ def main(args):
             records[key].append(vertex_record(pair_outputs(pair_head, (tracks, own, truths, result, pairs), decays), own, truths))
     records = {key: concat_records(some) for key, some in records.items()}
     share = lambda key: lambda r: decay_summary(r)["goal"][key] / max(decay_summary(r)["goal"]["decays"], 1)  # noqa: E731
+    # without mother codes the PV only: the same in both lists
+    lists = ["svs"] if args.no_mother_codes else list(PAIR_LISTS)
+    lines = lambda key, trained_on: [line for line in vertex_summary(records[key], trained_on, name)  # noqa: E731
+                                     if not (args.no_mother_codes and line.lstrip().startswith(("SV", "decay", "lowest pT")))]
+    statistics = [("S", lambda r: score(r)[0]), ("goal decays found", share("found")), ("found within 1 cm", share("within"))]
     differences = []
-    for label, statistic in (("S", lambda r: score(r)[0]), ("goal decays found", share("found")), ("found within 1 cm", share("within"))):
-        for key in PAIR_LISTS:
+    for label, statistic in statistics[:1] if args.no_mother_codes else statistics:
+        for key in lists:
             value, error = paired(records["finder"], records[key], statistic)
             differences.append(f"{label}, list of {key} minus B's finder: {100 * value:+.1f} +- {100 * error:.1f}%")
     text = "\n".join([
-        *(line for key in PAIR_LISTS for line in (
-            f"== pair step, list of {key}, its own cut", *vertex_summary(records[key], settings["source"], name))),
-        "== B's finder", *vertex_summary(records["finder"], "nothing (not trained)", name), "== paired", *differences])
+        f"{args.feature_cache_val}, events {args.first_event} to {args.first_event + len(records['finder']['has_pv']) - 1}",
+        *(line for key in lists for line in (f"== pair step, list of {key}, its own cut", *lines(key, settings["source"]))),
+        "== B's finder", *lines("finder", "nothing (not trained)"), "== paired", *differences])
     os.makedirs(args.out_dir, exist_ok=True)
     for key, record in records.items():
         np.savez(files[key] + ".npz", **record)
