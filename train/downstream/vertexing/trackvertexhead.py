@@ -28,12 +28,27 @@ def _in_cm(parameters, covariance):
     return parameters[..., :5] * scale, covariance[..., :5, :5] * scale[:, None] * scale
 
 
+def _curvature_covariance(perigee, covariance, bz):
+    """The covariance (..., 5, 5) of perigees (..., 5) (cm, q/p), with the signed curvature (1/cm) in bz (T) for q/p."""
+    theta, qop = perigee[..., 3], perigee[..., 4]
+    sin, one = torch.sin(theta), torch.ones_like(theta)
+    derivatives = torch.diag_embed(torch.stack([one, one, one, one, K_CM * bz / sin], -1))
+    derivatives[..., 4, 3] = -K_CM * bz * qop * torch.cos(theta) / sin ** 2
+    return derivatives @ covariance @ derivatives.mT
+
+
 def usable_tracks(tracks, decay=True):
-    """Which tracks (B, T) have P(real) > 0, a finite line and finite errors > 0: their decay line, or their PV line."""
+    """
+    Which tracks (B, T) have P(real) > 0, a finite line and finite errors > 0, also in curvature: their decay line, or
+    their PV line.
+    """
     given = decay and tracks.decay_parameters is not None
     parameters, covariance = (tracks.decay_parameters, tracks.decay_covariance) if given else (tracks.parameters, tracks.covariance)
+    # along the beam line the curvature's variance can round to below 0
+    curvature = _curvature_covariance(*_in_cm(parameters, covariance), tracks.bz)
     return ((tracks.p_real > 0) & torch.isfinite(parameters[..., :5]).all(-1) & torch.isfinite(covariance[..., :5, :5]).all((-2, -1))
-            & (covariance.diagonal(dim1=-2, dim2=-1)[..., :5] > 0).all(-1))
+            & (covariance.diagonal(dim1=-2, dim2=-1)[..., :5] > 0).all(-1)
+            & torch.isfinite(curvature).all((-2, -1)) & (curvature[..., 4, 4] > 0))
 
 
 def _fit_tracks(tracks, decay, error_scale):
@@ -99,13 +114,11 @@ class TrackVertexHead(nn.Module):
         """The network's input (B, T, _N_INPUTS), from each track's decay line (of a stand-in where not usable)."""
         fitted = _fit_tracks(tracks, True, 1.0)
         d0, z0, phi, theta, qop = fitted["perigee"].unbind(-1)
-        sin, one = torch.sin(theta), torch.ones_like(theta)
-        derivatives = torch.diag_embed(torch.stack([one, one, one, one, K_CM * tracks.bz / sin], -1))   # to the curvature
-        derivatives[..., 4, 3] = -K_CM * tracks.bz * qop * torch.cos(theta) / sin ** 2
-        covariance = derivatives @ fitted["covariance"] @ derivatives.mT
+        covariance = _curvature_covariance(fitted["perigee"], fitted["covariance"], tracks.bz)
         sigma = covariance.diagonal(dim1=-2, dim2=-1).sqrt()
         row, column = torch.tril_indices(5, 5, -1, device=sigma.device)
-        length = [torch.asinh(v / s) for v, s in zip((d0, z0, K_CM * tracks.bz * qop / sin), self.input_scale, strict=True)]
+        length = [torch.asinh(v / s) for v, s in zip((d0, z0, K_CM * tracks.bz * qop / torch.sin(theta)),
+                                                     self.input_scale, strict=True)]
         return torch.cat([torch.stack([*length, torch.cos(phi), torch.sin(phi), theta, tracks.p_real], -1),
                           (sigma / sigma.new_tensor(self.error_scale)).log(),
                           covariance[..., row, column] / (sigma[..., row] * sigma[..., column])], -1)
