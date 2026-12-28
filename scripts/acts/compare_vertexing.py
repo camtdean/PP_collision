@@ -34,10 +34,12 @@ With --records instead of --csv: plots of vertexing heads from their saved per-e
 and reco_pv in cm, NaN: none found; for the decay plot also lowest_pt, found and distance per decay):
 
     python scripts/acts/compare_vertexing.py --records "v2=<folder>/*/*/svs_fitted.npz" "v1.5=<...>" \
-        [--reference "original=<...>"] --out <dir> [--name pp_test_9k]
+        [--reference "original=<...>"] [--beam_line original] --out <dir> [--name pp_test_9k]
 
 - each NAME=PATTERN is one head; its files (parts of the events, seeds) are pooled, so its curves are the seeds' mean;
 - every head must be scored on the same events; --reference heads are drawn as dashed gray lines;
+- --beam_line heads return the beam line as x and y instead of measuring them: they are drawn in z only, with a note;
+- the +- of a share is its statistical error from the number of distinct true PVs (seeds repeat the same ones);
 - writes <name>_pv_within.png (share of all true PVs reconstructed within a distance, a missed PV counting as a
   failure), <name>_pv_residuals.png and, if the records hold decays, <name>_decays.png (decays found within 1 cm by
   their lowest daughter pT, only for heads whose records hold them).
@@ -330,6 +332,11 @@ def plain_axes(ax, xlabel, ylabel, title):
         spine.set_color(GRID)
 
 
+def share_error(share, record):
+    """Statistical error (%) of a share (%) of the record's true PVs, each counted once however many seeds repeat it."""
+    return np.sqrt(share * (100 - share) / len(np.unique(record["true_pv"][record["has_pv"]], axis=0)))
+
+
 def within_panel(ax, heads, styles, panel):
     """Share of all true PVs reconstructed within a distance; the legend gives it at PV_WINDOW."""
     name, axis, limit = panel
@@ -338,7 +345,8 @@ def within_panel(ax, heads, styles, panel):
         size = np.sort(np.abs(pv_residual(record, axis)))                # NaN last: never within
         share = 100 * np.searchsorted(size, distances, side="right") / len(size)
         at_window = 100 * np.mean(size < PV_WINDOW)
-        ax.plot(distances, share, label=f"{head}: {at_window:.1f}%", **styles[head])
+        ax.plot(distances, share, label=f"{head}: {at_window:.1f} \u00b1 {share_error(at_window, record):.1f}%",
+                **styles[head])
     if limit > PV_WINDOW:
         ax.axvline(PV_WINDOW, color=GRID, lw=1.5, zorder=1)
     ax.set_xlim(0, limit)
@@ -397,11 +405,26 @@ def record_figure(path, title, columns, draw):
     print(f"wrote {path}")
 
 
+def pv_panels(axes, draw, heads, styles, beam_line):
+    """The x, y, z and 3D panels, each filled by draw; the beam_line heads only in z, with a note in the others."""
+    for ax, panel in zip(axes, PV_PANELS, strict=True):
+        measured = {name: r for name, r in heads.items() if panel[0] == "z" or name not in beam_line}
+        if measured:
+            draw(ax, measured, styles, panel)
+        else:
+            plain_axes(ax, "", "", panel[0])
+        if len(measured) < len(heads):
+            ax.set_title(f"{', '.join(beam_line)} not shown: x, y not measured (beam line)", color=MUTED, loc="right",
+                         fontsize=9)
+
+
 def compare_records(args):
     """The --records plots: PV within a distance, PV residuals and decays."""
     names = [spec.partition("=")[0] for spec in (*args.records, *args.reference)]
     if len(set(names)) < len(names):
         sys.exit(f"--records and --reference need a different name for each head: {', '.join(names)}")
+    if not set(args.beam_line) <= set(names):
+        sys.exit(f"--beam_line takes names given to --records or --reference: {', '.join(names)}")
     heads, references = load_heads(args.records), load_heads(args.reference)
     styles, everyone = head_styles(heads, references), {**heads, **references}
     events = {name: true_events(name, r) for name, r in everyone.items()}
@@ -414,8 +437,8 @@ def compare_records(args):
     path = os.path.join(out_dir, args.name.replace(" ", "_") + "_{}.png")
     for kind, panel, title in (("pv_within", within_panel, "Primary vertices reconstructed within a distance"),
                                ("pv_residuals", spread_panel, "Primary vertex residuals")):
-        record_figure(path.format(kind), f"{title}: {args.name}, {count:,} true PVs", 2, lambda axes, panel=panel: [
-            panel(ax, everyone, styles, which) for ax, which in zip(axes, PV_PANELS, strict=True)])
+        record_figure(path.format(kind), f"{title}: {args.name}, every head on the same {count:,} true PVs", 2,
+                      lambda axes, panel=panel: pv_panels(axes, panel, everyone, styles, args.beam_line))
     decays = {name: r for name, r in everyone.items() if len(r.get("lowest_pt", ()))}
     if decays:
         record_figure(path.format("decays"), f"Decays found: {args.name}", 1,
@@ -430,6 +453,8 @@ def make_parser():
     source.add_argument("--records", nargs="+", metavar="NAME=PATTERN", help="plot these heads' saved records instead")
     parser.add_argument("--reference", nargs="+", default=[], metavar="NAME=PATTERN",
                         help="--records: dashed gray lines")
+    parser.add_argument("--beam_line", nargs="+", default=[], metavar="NAME",
+                        help="--records: heads that return the beam line as x and y, drawn in z only")
     parser.add_argument("--name", default="records", help="--records: the event set's name, for titles and file names")
     parser.add_argument("--detector", help="--csv: detector file (scripts/acts/detectors/<name>/<name>.yaml)")
     parser.add_argument("--tracks", choices=("finder", "truth", "both"), default="both")
