@@ -29,9 +29,22 @@ SV definitions (truth from the CSV; the same for both track sets, and as eval_ve
   then found (scores.match_svs);
 - SV residual: matched SVs against their true SV's position; all SVs against their tracks' median truth origin (for
   an unmatched SV that is mostly the PV, so its residual says little).
+
+With --records instead of --csv: plots of vertexing heads from their saved per-event records (.npz with has_pv, true_pv
+and reco_pv in cm, NaN: none found; for the decay plot also lowest_pt, found and distance per decay):
+
+    python scripts/acts/compare_vertexing.py --records "v2=<folder>/*/*/svs_fitted.npz" "v1.5=<...>" \
+        [--reference "original=<...>"] --out <dir> [--name pp_test_9k]
+
+- each NAME=PATTERN is one head; its files (parts of the events, seeds) are pooled, so its curves are the seeds' mean;
+- every head must be scored on the same events; --reference heads are drawn as dashed gray lines;
+- writes <name>_pv_within.png (share of all true PVs reconstructed within a distance, a missed PV counting as a
+  failure), <name>_pv_residuals.png and, if the records hold decays, <name>_decays.png (decays found within 1 cm by
+  their lowest daughter pT, only for heads whose records hold them).
 """
 import argparse
 import csv
+import glob
 import os
 import subprocess
 import sys
@@ -260,10 +273,165 @@ def figure(path, rows, columns, draw):
     plt.close(fig)
 
 
-def main():
+HEAD_COLORS = ("#257de0", "#f47230", "#00b894")   # told apart with colour-blind vision too; at most three heads
+INK, MUTED, GRID = "#191919", "#666666", "#e4e4e4"
+# the PV panels: name, axis (None: 3D distance), plotted range (cm)
+PV_PANELS = (("x", 0, 0.25), ("y", 1, 0.25), ("z", 2, 1.0), ("3D", None, 1.0))
+PV_WINDOW = 0.25                                  # cm: a PV within this in z counts as reconstructed (the score S)
+DECAY_WINDOW = 1.0                                # cm: the same for a decay, in 3D
+PT_EDGES = (0.0, 0.15, 0.25, 0.5, np.inf)         # GeV
+
+
+def load_heads(specs):
+    """{name: its records' arrays, the files of NAME=PATTERN joined}."""
+    heads = {}
+    for spec in specs:
+        name, _, pattern = spec.partition("=")
+        paths = sorted(glob.glob(os.path.expanduser(pattern)))
+        if not paths:
+            sys.exit(f"{spec}: no files (expected NAME=PATTERN)")
+        parts = [dict(np.load(path)) for path in paths]
+        heads[name] = {k: np.concatenate([part[k] for part in parts]) for k in parts[0]}
+    return heads
+
+
+def true_events(name, record):
+    """The distinct true PVs (N, 3) of a head's records; exits unless each is there equally often (once per seed)."""
+    truth, times = np.unique(record["true_pv"][record["has_pv"]], axis=0, return_counts=True)
+    if len(np.unique(times)) > 1:
+        sys.exit(f"{name}: some events are in its files {times.min()} times, others {times.max()} (a part missing or "
+                 "matched twice?)")
+    return truth
+
+
+def pv_residual(record, axis):
+    """reco - true (cm) of the events with a true PV along axis (None: the 3D distance); NaN: no PV found."""
+    residual = (record["reco_pv"] - record["true_pv"])[record["has_pv"]]
+    return np.linalg.norm(residual, axis=1) if axis is None else residual[:, axis]
+
+
+def head_styles(heads, references):
+    """Line style per head: a colour each, the reference heads dashed gray."""
+    if len(heads) > len(HEAD_COLORS):
+        sys.exit(f"--records takes at most {len(HEAD_COLORS)} heads")
+    return {**{name: dict(color=MUTED, lw=1.5, ls=(0, (6, 4)), zorder=2) for name in references},
+            **{name: dict(color=color, lw=2, zorder=3) for name, color in zip(heads, HEAD_COLORS, strict=False)}}
+
+
+def plain_axes(ax, xlabel, ylabel, title):
+    ax.set_xlabel(xlabel, color=MUTED)
+    ax.set_ylabel(ylabel, color=MUTED)
+    ax.set_title(title, color=INK, loc="left", fontsize=11)
+    ax.grid(color=GRID, lw=0.8)
+    ax.set_axisbelow(True)
+    ax.tick_params(colors=MUTED, length=0)
+    for side, spine in ax.spines.items():
+        spine.set_visible(side == "bottom")
+        spine.set_color(GRID)
+
+
+def within_panel(ax, heads, styles, panel):
+    """Share of all true PVs reconstructed within a distance; the legend gives it at PV_WINDOW."""
+    name, axis, limit = panel
+    distances = np.linspace(0, limit, 401)
+    for head, record in heads.items():
+        size = np.sort(np.abs(pv_residual(record, axis)))                # NaN last: never within
+        share = 100 * np.searchsorted(size, distances, side="right") / len(size)
+        at_window = 100 * np.mean(size < PV_WINDOW)
+        ax.plot(distances, share, label=f"{head}: {at_window:.1f}%", **styles[head])
+    if limit > PV_WINDOW:
+        ax.axvline(PV_WINDOW, color=GRID, lw=1.5, zorder=1)
+    ax.set_xlim(0, limit)
+    ax.set_ylim(0, 100)
+    plain_axes(ax, "3D distance (cm)" if axis is None else f"|reco - true| in {name} (cm)",
+               "true PVs within it (%)", name)
+    ax.legend(title=f"within {PV_WINDOW} cm", frameon=False, loc="lower right", fontsize=9, title_fontsize=9)
+
+
+def spread_panel(ax, heads, styles, panel):
+    """Distribution of the PV residual, in % of all true PVs per bin; the end bins hold what lies beyond the range."""
+    name, axis, limit = panel
+    edges = np.linspace(0 if axis is None else -limit, limit, 51)
+    for head, record in heads.items():
+        residual = pv_residual(record, axis)
+        median = np.nanmedian(np.abs(residual))
+        counts, _ = np.histogram(np.clip(residual[np.isfinite(residual)], edges[0], edges[-1]), bins=edges)
+        ax.stairs(100 * counts / len(residual), edges, label=f"{head}: {median:.3f} cm", **styles[head])
+    ax.set_xlim(edges[0], edges[-1])
+    ax.set_ylim(0, 1.5 * ax.dataLim.ymax)                                # room for the legend above the peak
+    plain_axes(ax, "3D distance (cm)" if axis is None else f"reco - true in {name} (cm)", "true PVs per bin (%)", name)
+    ax.legend(title="median size", frameon=False, loc="upper right", fontsize=9, title_fontsize=9)
+
+
+def decay_panel(ax, heads, styles):
+    """Share of the decays found within DECAY_WINDOW, by their lowest daughter pT."""
+    width = 0.8 / len(heads)
+    for k, (head, record) in enumerate(heads.items()):
+        good = record["found"] & (record["distance"] < DECAY_WINDOW)
+        for b, (low, high) in enumerate(zip(PT_EDGES, PT_EDGES[1:], strict=False)):
+            mine = (record["lowest_pt"] >= low) & (record["lowest_pt"] < high)
+            share = 100 * good[mine].mean() if mine.any() else np.nan
+            x = b + (k - (len(heads) - 1) / 2) * width
+            ax.bar(x, share, 0.9 * width, color=styles[head]["color"], label=head if b == 0 else None)
+            ax.annotate(f"{share:.0f}", (x, share), (0, 3), textcoords="offset points", ha="center",
+                        color=INK, fontsize=9)
+    ax.set_xticks(range(len(PT_EDGES) - 1), [f"{low:g}-{high:g}" if np.isfinite(high) else f"over {low:g}"
+                                             for low, high in zip(PT_EDGES, PT_EDGES[1:], strict=False)])
+    ax.set_ylim(0, 100)
+    plain_axes(ax, "lowest daughter pT (GeV)", f"decays found within {DECAY_WINDOW:g} cm (%)", "")
+    ax.grid(visible=False, axis="x")
+    ax.legend(frameon=False, loc="upper left", fontsize=9)
+
+
+def record_figure(path, title, columns, draw):
+    """A PNG of the panels draw(axes) fills, columns x columns of them, under a title."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, axes = plt.subplots(columns, columns, figsize=(11, 8.5) if columns > 1 else (8, 5), squeeze=False)
+    draw(axes.ravel())
+    fig.suptitle(title, x=0.01, ha="left", color=INK, fontsize=13)
+    fig.tight_layout()
+    fig.savefig(path, dpi=160)
+    plt.close(fig)
+    print(f"wrote {path}")
+
+
+def compare_records(args):
+    """The --records plots: PV within a distance, PV residuals and decays."""
+    names = [spec.partition("=")[0] for spec in (*args.records, *args.reference)]
+    if len(set(names)) < len(names):
+        sys.exit(f"--records and --reference need a different name for each head: {', '.join(names)}")
+    heads, references = load_heads(args.records), load_heads(args.reference)
+    styles, everyone = head_styles(heads, references), {**heads, **references}
+    events = {name: true_events(name, r) for name, r in everyone.items()}
+    first = next(iter(events))
+    for name, truth in events.items():
+        if not np.array_equal(truth, events[first]):
+            sys.exit(f"{name} and {first} were not scored on the same events")
+    out_dir, count = args.out or ".", len(events[first])
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, args.name.replace(" ", "_") + "_{}.png")
+    for kind, panel, title in (("pv_within", within_panel, "Primary vertices reconstructed within a distance"),
+                               ("pv_residuals", spread_panel, "Primary vertex residuals")):
+        record_figure(path.format(kind), f"{title}: {args.name}, {count:,} true PVs", 2, lambda axes, panel=panel: [
+            panel(ax, everyone, styles, which) for ax, which in zip(axes, PV_PANELS, strict=True)])
+    decays = {name: r for name, r in everyone.items() if len(r.get("lowest_pt", ()))}
+    if decays:
+        record_figure(path.format("decays"), f"Decays found: {args.name}", 1,
+                      lambda axes: decay_panel(axes[0], decays, styles))
+    return 0
+
+
+def make_parser():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--csv", required=True)
-    parser.add_argument("--detector", required=True, help="detector file (scripts/acts/detectors/<name>/<name>.yaml)")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--csv")
+    source.add_argument("--records", nargs="+", metavar="NAME=PATTERN", help="plot these heads' saved records instead")
+    parser.add_argument("--reference", nargs="+", default=[], metavar="NAME=PATTERN",
+                        help="--records: dashed gray lines")
+    parser.add_argument("--name", default="records", help="--records: the event set's name, for titles and file names")
+    parser.add_argument("--detector", help="--csv: detector file (scripts/acts/detectors/<name>/<name>.yaml)")
     parser.add_argument("--tracks", choices=("finder", "truth", "both"), default="both")
     parser.add_argument("--max_events", type=int, default=0, help="the CSV's first events (0: all)")
     parser.add_argument("--out", help="output folder (default: compare/ beside the CSV's folder)")
@@ -271,7 +439,16 @@ def main():
     parser.add_argument("--sv_range", type=float, default=2.0, help="plotted SV residual range, cm (3D: 1.5x)")
     parser.add_argument("--origin_tolerance", type=float, default=0.1, help="cm: a true SV's least distance from the true PV")
     parser.add_argument("--chunk_events", type=int, default=32, help="events per HybridVertexHead call (as the eval)")
+    return parser
+
+
+def main():
+    parser = make_parser()
     args = parser.parse_args()
+    if args.records:
+        return compare_records(args)
+    if not args.detector:
+        parser.error("--csv needs --detector")
     out_dir = args.out or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(args.csv))), "compare")
     os.makedirs(out_dir, exist_ok=True)
     name = os.path.basename(args.csv).replace("_per_point_data.csv", "").replace(".csv", "")

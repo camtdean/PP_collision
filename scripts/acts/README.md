@@ -44,7 +44,7 @@ Options after `eval` or `compare` go to the Python script, e.g. `eval --max_eval
 | `acts_worker.py` | runs in the image; HybridVertexHead starts it once and streams track states to it |
 | `detectors/<name>/` | the detector file template `<name>.yaml` and the tools that make its inputs |
 | `check_geometry.py` | a detector's geometry and material map in ACTS |
-| `compare_vertexing.py` | the PV reconstructions (HybridVertexHead, ACTS AMVF) against truth: per-event CSV, residual plots in x, y, z and 3D, error table; SVs per event and SV residuals (secondary PNG) |
+| `compare_vertexing.py` | the PV reconstructions (HybridVertexHead, ACTS AMVF) against truth: per-event CSV, residual plots in x, y, z and 3D, error table; SVs per event and SV residuals (secondary PNG); with `--records`: PV and decay plots of vertexing heads from their saved records |
 | `acts_vertexing.py` | ACTS's vertex finder as shipped (AMVF, Gaussian seeder) on given tracks, for the comparison |
 
 Tracks ACTS fails to propagate are dropped; those the hit fit had kept are flagged in `acts_failed`. Where the
