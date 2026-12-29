@@ -18,6 +18,7 @@ from torch.nn.utils.rnn import pad_sequence
 from torch.utils.data import BatchSampler, DataLoader, Dataset, RandomSampler, SequentialSampler
 from train_particle_head import make_loaders
 from vertexing.fittedline import CURVATURE_BZ, FittedLine, curvature_line
+from vertexing.hybridheadv2 import HybridHeadV2
 from vertexing.pairvertex import PairVertexHead
 from vertexing.particleloss import VERTEX_WEIGHTS, line_residual, matrix_nll, particle_losses, vertex_losses
 from vertexing.particlescores import cut_for_fakes, decay_summary, sv_matches, track_particle, true_svs, vertex_record
@@ -389,3 +390,17 @@ def load_pair_head(path, vertex_fit, device="cpu"):
     head = PairVertexHead(vertex_fit, **saved["settings"]["pair_head"]).to(device).eval()
     head.load_state_dict(saved["state_dict"])
     return head.requires_grad_(False), saved["settings"]
+
+
+def load_hybridheadv2(pair_head, detector_file, cache, device="cpu"):
+    """
+    HybridHeadV2 for use on device, from the checkpoint pair_head, which names its particle head's and FittedLine's.
+    cache: what the features to be given were made with (cache_meta.json's); ValueError if the head was trained on
+    another kind.
+    """
+    conventional = load_head(detector_file, field_map=None)        # its vertex fit, hit errors, beam line, field
+    pairs, settings = load_pair_head(pair_head, conventional.vertex_fit, device)
+    detector = conventional.tracks.detector
+    return HybridHeadV2(frozen_particle_head(settings["particle_head"], cache, device),
+                        load_fitted_line(settings["fitted_line"], detector, settings["particle_head"], device),
+                        vertex_finder(detector_file, **settings["finder"], device=device), pairs, detector.Bz).eval()
