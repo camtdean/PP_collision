@@ -341,6 +341,7 @@ def add_track_arguments(parser):
     add("--fitted_line", default=None, help="its trained FittedLine's checkpoint (default: trained here)")
     add("--out_dir", required=True, help="new folder for the logs, checkpoints and records")
     add("--batch_size", type=int, default=16, help="events per batch of the frozen particle head")
+    add("--scale_fit_errors", action="store_true", help="FittedLine may shrink the PV lines' errors below the fits'")
     add("--line_epochs", type=int, default=25, help="FittedLine's epochs")
     add("--line_batch_size", type=int, default=4096, help="tracks per step of FittedLine")
     add("--line_max_lr", type=float, default=1e-3, help="FittedLine's highest learning rate")
@@ -359,7 +360,7 @@ def make_tracks(args, detector):
         raise FileExistsError(f"{args.out_dir} exists: choose another folder")
     training, validation, cache = make_loaders(args)
     head = frozen_particle_head(args.particle_head, cache, args.device)
-    line_settings = {"state_dim": head.prototype_embed.weight.shape[1]}
+    line_settings = {"state_dim": head.prototype_embed.weight.shape[1], "scale_fit_errors": args.scale_fit_errors}
     torch.manual_seed(args.seed)
     fitted_line = (FittedLine(detector, **line_settings).to(args.device) if args.fitted_line is None
                    else load_fitted_line(args.fitted_line, detector, args.particle_head, args.device))

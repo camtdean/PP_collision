@@ -59,16 +59,19 @@ class FittedLine(nn.Module):
             lines; also the units of the correction, which starts at 0.
         input_scale: d0 (cm), z0 (cm) and curvature (1/cm) enter the network as asinh(value / this).
         min_hits: tracks with fewer hits are not fitted; the decay line keeps all hits where fewer would be left.
+        scale_fit_errors: the network also gives a factor on each of the PV line's five errors from the fit, so that a
+            corrected line's errors can be smaller than its fit's; False: they cannot.
     """
 
     def __init__(self, detector, state_dim=256, error_start=(0.1, 0.1, 0.01, 0.01, 0.0002), input_scale=(1.0, 10.0, 0.004),
-                 min_hits=3):
+                 min_hits=3, scale_fit_errors=False):
         super().__init__()
         self.detector, self.input_scale, self.min_hits = copy.copy(detector), input_scale, min_hits
+        self.scale_fit_errors = scale_fit_errors
         self.detector.Bz, self.detector.field_map = CURVATURE_BZ, None
         self.norm = nn.LayerNorm(state_dim)
         self.mlp = nn.Sequential(nn.Linear(state_dim + 6, state_dim), nn.GELU(), nn.Linear(state_dim, state_dim), nn.GELU(),
-                                 nn.Linear(state_dim, 5 + 2 * 15))
+                                 nn.Linear(state_dim, 5 + 2 * 15 + 5 * scale_fit_errors))
         nn.init.zeros_(self.mlp[-1].weight)
         nn.init.zeros_(self.mlp[-1].bias)
         # a setting, not a weight: not in checkpoints
@@ -123,8 +126,11 @@ class FittedLine(nn.Module):
         d0, z0, curvature = (torch.asinh(line[..., k] / scale) for k, scale in zip((0, 1, 4), self.input_scale, strict=True))
         seen = torch.stack([d0, z0, torch.cos(line[..., 2]), torch.sin(line[..., 2]), line[..., 3], curvature], -1)
         state = self.norm(state.detach())
-        move, *raw = self.mlp(torch.cat([state, seen.nan_to_num().to(state.dtype)], -1)).double().split((5, 15, 15), -1)
-        learned, decay_learned = map(self._learned_covariance, raw)
+        output = self.mlp(torch.cat([state, seen.nan_to_num().to(state.dtype)], -1)).double()
+        move, raw, decay_raw, scale = output.split((5, 15, 15, 5 * self.scale_fit_errors), -1)
+        learned, decay_learned = self._learned_covariance(raw), self._learned_covariance(decay_raw)
+        if self.scale_fit_errors:
+            covariance = covariance * scale.exp().unsqueeze(-1) * scale.exp().unsqueeze(-2)
         whiten, good = _whitening(covariance + learned)
         decay_whiten, decay_good = _whitening(decay_covariance + decay_learned)
         line = line + self.error_start.double() * move

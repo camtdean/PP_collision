@@ -39,7 +39,8 @@ and reco_pv in cm, NaN: none found; for the decay plot also lowest_pt, found and
 - each NAME=PATTERN is one head; its files (parts of the events, seeds) are pooled, so its curves are the seeds' mean;
 - every head must be scored on the same events; --reference heads are drawn as dashed gray lines;
 - --beam_line heads return the beam line as x and y instead of measuring them: they are drawn in z only, with a note;
-- the +- of a share is its statistical error from the number of distinct true PVs (seeds repeat the same ones);
+- a note gives each --records head's number of trainings (seeds: how often its files repeat the events);
+- the +- of a share is its statistical error from the number of distinct true PVs or decays (seeds repeat them);
 - writes <name>_pv_within.png (share of all true PVs reconstructed within a distance, a missed PV counting as a
   failure), <name>_pv_residuals.png and, if the records hold decays, <name>_decays.png (decays found within 1 cm by
   their lowest daughter pT, only for heads whose records hold them).
@@ -281,6 +282,8 @@ INK, MUTED, GRID = "#191919", "#666666", "#e4e4e4"
 PV_PANELS = (("x", 0, 0.25), ("y", 1, 0.25), ("z", 2, 1.0), ("3D", None, 1.0))
 PV_WINDOW = 0.25                                  # cm: a PV within this in z counts as reconstructed (the score S)
 DECAY_WINDOW = 1.0                                # cm: the same for a decay, in 3D
+MIN_FIT_ENTRIES = 100                             # fewer residuals are not fitted
+MIN_ALPHA = 0.5                                   # below it a fit is hardly Gaussian anywhere: no clear peak
 PT_EDGES = (0.0, 0.15, 0.25, 0.5, np.inf)         # GeV
 
 
@@ -295,6 +298,11 @@ def load_heads(specs):
         parts = [dict(np.load(path)) for path in paths]
         heads[name] = {k: np.concatenate([part[k] for part in parts]) for k in parts[0]}
     return heads
+
+
+def seed_count(record):
+    """How often a head's records repeat each true PV: once per seed."""
+    return int(np.unique(record["true_pv"][record["has_pv"]], axis=0, return_counts=True)[1].max())
 
 
 def true_events(name, record):
@@ -313,11 +321,17 @@ def pv_residual(record, axis):
 
 
 def head_styles(heads, references):
-    """Line style per head: a colour each, the reference heads dashed gray."""
+    """Line style and legend name per head: a colour each, the reference heads dashed gray."""
     if len(heads) > len(HEAD_COLORS):
         sys.exit(f"--records takes at most {len(HEAD_COLORS)} heads")
-    return {**{name: dict(color=MUTED, lw=1.5, ls=(0, (6, 4)), zorder=2) for name in references},
-            **{name: dict(color=color, lw=2, zorder=3) for name, color in zip(heads, HEAD_COLORS, strict=False)}}
+    return {**{name: dict(label=name, color=MUTED, lw=1.5, ls=(0, (6, 4)), zorder=2) for name in references},
+            **{name: dict(label=name, color=color, lw=2, zorder=3)
+               for name, color in zip(heads, HEAD_COLORS, strict=False)}}
+
+
+def trainings_note(heads):
+    """The plots' note on how many trainings each head's results are averaged over."""
+    return f"Trainings averaged: {', '.join(f'{seed_count(record)} for {name}' for name, record in heads.items())}."
 
 
 def plain_axes(ax, xlabel, ylabel, title):
@@ -332,9 +346,11 @@ def plain_axes(ax, xlabel, ylabel, title):
         spine.set_color(GRID)
 
 
-def share_error(share, record):
-    """Statistical error (%) of a share (%) of the record's true PVs, each counted once however many seeds repeat it."""
-    return np.sqrt(share * (100 - share) / len(np.unique(record["true_pv"][record["has_pv"]], axis=0)))
+def share_error(share, record, entries=None):
+    """Statistical error (%) of a share (%) of entries of the record (default: its true PVs), each counted once however
+    many seeds repeat it."""
+    entries = record["has_pv"].sum() if entries is None else entries
+    return np.sqrt(share * (100 - share) * seed_count(record) / entries)
 
 
 def within_panel(ax, heads, styles, panel):
@@ -345,61 +361,108 @@ def within_panel(ax, heads, styles, panel):
         size = np.sort(np.abs(pv_residual(record, axis)))                # NaN last: never within
         share = 100 * np.searchsorted(size, distances, side="right") / len(size)
         at_window = 100 * np.mean(size < PV_WINDOW)
-        ax.plot(distances, share, label=f"{head}: {at_window:.1f} \u00b1 {share_error(at_window, record):.1f}%",
-                **styles[head])
+        label = f"{styles[head]['label']}: {at_window:.1f} \u00b1 {share_error(at_window, record):.1f}%"
+        ax.plot(distances, share, **{**styles[head], "label": label})
     if limit > PV_WINDOW:
         ax.axvline(PV_WINDOW, color=GRID, lw=1.5, zorder=1)
     ax.set_xlim(0, limit)
     ax.set_ylim(0, 100)
-    plain_axes(ax, "3D distance (cm)" if axis is None else f"|reco - true| in {name} (cm)",
+    plain_axes(ax, "3D residual (cm)" if axis is None else f"|reco - true| in {name} (cm)",
                "true PVs within it (%)", name)
     ax.legend(title=f"within {PV_WINDOW} cm", frameon=False, loc="lower right", fontsize=9, title_fontsize=9)
 
 
+def crystal_ball(x, mean, sigma, alpha, power):
+    """The double-sided crystal ball, 1 at its peak: a Gaussian up to alpha sigma on each side, then power-law tails."""
+    size = np.abs(x - mean) / sigma
+    tail = np.exp(-alpha ** 2 / 2) * (1 + alpha / power * (np.maximum(size, alpha) - alpha)) ** -power
+    return np.where(size < alpha, np.exp(-size ** 2 / 2), tail)
+
+
+def fit_crystal_ball(residual, limit):
+    """crystal_ball's (mean, sigma, alpha, power) of the residuals within limit, by maximum likelihood in 400 bins;
+    None: too few of them, or no fit converged."""
+    from scipy.optimize import minimize
+    counts, edges = np.histogram(residual, bins=400, range=(-limit, limit))
+    if counts.sum() < MIN_FIT_ENTRIES:
+        return None
+    centres = (edges[1:] + edges[:-1]) / 2
+
+    def shape(p):                                                        # sigma, alpha > 0 and power > 1 for any p
+        return p[0] * limit, np.exp(p[1]), np.exp(p[2]), 1 + np.exp(p[3])
+
+    def loss(p):
+        density = crystal_ball(centres, *shape(p)) + 1e-300
+        return -(counts * np.log(density / density.sum())).sum()
+
+    width = np.log(max(np.median(np.abs(residual[np.abs(residual) <= limit])), 1e-3 * limit))
+    fits = [minimize(loss, (0.0, width, np.log(alpha), np.log(2.0)), method="Nelder-Mead",
+                     options={"maxiter": 4000, "xatol": 1e-5, "fatol": 1e-3}) for alpha in (0.7, 1.3)]
+    best = min((fit for fit in fits if fit.success), key=lambda fit: fit.fun, default=None)
+    return None if best is None else shape(best.x)
+
+
 def spread_panel(ax, heads, styles, panel):
-    """Distribution of the PV residual, in % of all true PVs per bin; the end bins hold what lies beyond the range."""
+    """Distribution of the PV residual, in % of all true PVs per bin; values beyond the range are not drawn.
+    In x, y and z with the crystal ball fit to the values drawn (dotted). The legend gives the median size of all, drawn
+    or not, and the fit's sigma, unless it has no clear peak."""
     name, axis, limit = panel
     edges = np.linspace(0 if axis is None else -limit, limit, 51)
     for head, record in heads.items():
         residual = pv_residual(record, axis)
         median = np.nanmedian(np.abs(residual))
-        counts, _ = np.histogram(np.clip(residual[np.isfinite(residual)], edges[0], edges[-1]), bins=edges)
-        ax.stairs(100 * counts / len(residual), edges, label=f"{head}: {median:.3f} cm", **styles[head])
+        found = residual[np.isfinite(residual)]
+        shares = 100 * np.histogram(found, bins=edges)[0] / len(residual)
+        label = f"{styles[head]['label']}: {median:.3f} cm"
+        if axis is not None and (fit := fit_crystal_ball(found, limit)):
+            x = np.linspace(-limit, limit, 1001)
+            curve = crystal_ball(x, *fit)
+            ax.plot(x, curve * shares.sum() * (edges[1] - edges[0]) / (curve.mean() * 2 * limit),
+                    color=styles[head]["color"], lw=1.2, ls=":", zorder=4)
+            label += f", \u03c3 {fit[1]:.3f} cm" if fit[2] >= MIN_ALPHA else ", no clear peak"
+        ax.stairs(shares, edges, **{**styles[head], "label": label})
     ax.set_xlim(edges[0], edges[-1])
     ax.set_ylim(0, 1.5 * ax.dataLim.ymax)                                # room for the legend above the peak
-    plain_axes(ax, "3D distance (cm)" if axis is None else f"reco - true in {name} (cm)", "true PVs per bin (%)", name)
-    ax.legend(title="median size", frameon=False, loc="upper right", fontsize=9, title_fontsize=9)
+    plain_axes(ax, "3D residual (cm)" if axis is None else f"reco - true in {name} (cm)", "true PVs per bin (%)", name)
+    ax.legend(title="median size" if axis is None else "median size, width of the peak", frameon=False,
+              loc="upper right", fontsize=9, title_fontsize=9)
 
 
 def decay_panel(ax, heads, styles):
-    """Share of the decays found within DECAY_WINDOW, by their lowest daughter pT."""
-    width = 0.8 / len(heads)
+    """Share of the decays found within DECAY_WINDOW and its statistical error, by their lowest daughter pT."""
+    width, ticks, top = 0.8 / len(heads), {}, 0.0
     for k, (head, record) in enumerate(heads.items()):
         good = record["found"] & (record["distance"] < DECAY_WINDOW)
         for b, (low, high) in enumerate(zip(PT_EDGES, PT_EDGES[1:], strict=False)):
             mine = (record["lowest_pt"] >= low) & (record["lowest_pt"] < high)
             share = 100 * good[mine].mean() if mine.any() else np.nan
+            error = share_error(share, record, mine.sum()) if mine.any() else 0.0
+            top = np.nanmax([top, share + error])
             x = b + (k - (len(heads) - 1) / 2) * width
-            ax.bar(x, share, 0.9 * width, color=styles[head]["color"], label=head if b == 0 else None)
-            ax.annotate(f"{share:.0f}", (x, share), (0, 3), textcoords="offset points", ha="center",
+            ax.bar(x, share, 0.9 * width, color=styles[head]["color"], label=styles[head]["label"] if b == 0 else None)
+            ax.errorbar(x, share, error, color=INK, lw=1, capsize=3)
+            ax.annotate(f"{share:.0f}", (x, share + error), (0, 3), textcoords="offset points", ha="center",
                         color=INK, fontsize=9)
-    ax.set_xticks(range(len(PT_EDGES) - 1), [f"{low:g}-{high:g}" if np.isfinite(high) else f"over {low:g}"
-                                             for low, high in zip(PT_EDGES, PT_EDGES[1:], strict=False)])
-    ax.set_ylim(0, 100)
+            pt = f"{low:g}-{high:g}" if np.isfinite(high) else f"over {low:g}"
+            ticks[b] = f"{pt}\n{mine.sum() // seed_count(record):,} decays"
+    ax.set_xticks(list(ticks), list(ticks.values()))
+    ax.set_yticks(range(0, 101, 20))
+    ax.set_ylim(0, max(100, 1.06 * top))                                 # room for the numbers above the error bars
     plain_axes(ax, "lowest daughter pT (GeV)", f"decays found within {DECAY_WINDOW:g} cm (%)", "")
     ax.grid(visible=False, axis="x")
-    ax.legend(frameon=False, loc="upper left", fontsize=9)
+    ax.legend(title="bars: statistical error", frameon=False, loc="upper left", fontsize=9, title_fontsize=9)
 
 
-def record_figure(path, title, columns, draw):
-    """A PNG of the panels draw(axes) fills, columns x columns of them, under a title."""
+def record_figure(path, title, columns, draw, note=""):
+    """A PNG of the panels draw(axes) fills, columns x columns of them, under a title, with a note at the bottom."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     fig, axes = plt.subplots(columns, columns, figsize=(11, 8.5) if columns > 1 else (8, 5), squeeze=False)
     draw(axes.ravel())
     fig.suptitle(title, x=0.01, ha="left", color=INK, fontsize=13)
-    fig.tight_layout()
+    fig.text(0.01, 0.01, note, color=MUTED, fontsize=9)
+    fig.tight_layout(rect=(0, 0.03 if note else 0, 1, 1))
     fig.savefig(path, dpi=160)
     plt.close(fig)
     print(f"wrote {path}")
@@ -426,23 +489,26 @@ def compare_records(args):
     if not set(args.beam_line) <= set(names):
         sys.exit(f"--beam_line takes names given to --records or --reference: {', '.join(names)}")
     heads, references = load_heads(args.records), load_heads(args.reference)
-    styles, everyone = head_styles(heads, references), {**heads, **references}
-    events = {name: true_events(name, r) for name, r in everyone.items()}
+    events = {name: true_events(name, r) for name, r in {**heads, **references}.items()}
     first = next(iter(events))
     for name, truth in events.items():
         if not np.array_equal(truth, events[first]):
             sys.exit(f"{name} and {first} were not scored on the same events")
-    out_dir, count = args.out or ".", len(events[first])
+    styles, everyone = head_styles(heads, references), {**heads, **references}
+    out_dir, count, trainings = args.out or ".", len(events[first]), trainings_note(heads)
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, args.name.replace(" ", "_") + "_{}.png")
-    for kind, panel, title in (("pv_within", within_panel, "Primary vertices reconstructed within a distance"),
-                               ("pv_residuals", spread_panel, "Primary vertex residuals")):
+    for kind, panel, title, note in (
+            ("pv_within", within_panel, "Primary vertices reconstructed within a distance", ""),
+            ("pv_residuals", spread_panel, "Primary vertex residuals",
+             "Dotted: double-sided crystal ball fits; \u03c3 is the width of their Gaussian part.")):
         record_figure(path.format(kind), f"{title}: {args.name}, every head on the same {count:,} true PVs", 2,
-                      lambda axes, panel=panel: pv_panels(axes, panel, everyone, styles, args.beam_line))
+                      lambda axes, panel=panel: pv_panels(axes, panel, everyone, styles, args.beam_line),
+                      f"{trainings} {note}".strip())
     decays = {name: r for name, r in everyone.items() if len(r.get("lowest_pt", ()))}
     if decays:
         record_figure(path.format("decays"), f"Decays found: {args.name}", 1,
-                      lambda axes: decay_panel(axes[0], decays, styles))
+                      lambda axes: decay_panel(axes[0], decays, styles), trainings)
     return 0
 
 
