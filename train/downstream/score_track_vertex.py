@@ -8,8 +8,9 @@ optionally a trained TrackVertexHead and B with its trained TrackScorer. Run fro
 
 Kind: the reconstruction's score. --tracks fitted: the tracks it was trained on (its particle head and FittedLine); builder: B's
 (the TrackBuilder on the same hits, through ACTS where the detector file has it). Writes the head's two lists, at its own cuts and
-with the PV it was trained with (vertex_finder), decays_<tracks>.npz (by P(decay)) and svs_<tracks>.npz (by P(any kind but none)),
-B's finder_<tracks>.npz (all particlescores.vertex_record) and summary_<tracks>.txt. Data without mother codes
+with the PV of its saved finder settings (vertex_finder; checkpoints without plain_fit in them were trained with
+B's finder's PV and get the plain fit's), decays_<tracks>.npz (by P(decay)) and svs_<tracks>.npz (by P(any kind but
+none)), B's finder_<tracks>.npz (all particlescores.vertex_record) and summary_<tracks>.txt. Data without mother codes
 (--no_mother_codes) score the PV only: the summary leaves out the SVs, and the records' SV entries count no decay.
 
 --vertex_head adds the slot head (slots_<tracks>.npz) on the same tracks; it must have been trained on the pair step's.
@@ -68,7 +69,8 @@ def make_source(args, settings):
     if args.tracks == "fitted":
         detector = load_head(args.detector, field_map=None).tracks.detector
         fitted_line = load_fitted_line(settings["fitted_line"], detector, settings["particle_head"], args.device)
-        find = vertex_finder(args.detector, args.finder_min_pt, args.finder_max_d0, find_secondary=True, device=args.device)
+        find = vertex_finder(args.detector, args.finder_min_pt, args.finder_max_d0, find_secondary=True,
+                             plain_fit=False, device=args.device)
 
         def source(out, points, mask):
             tracks = from_particle_head(fitted_line(out, points, mask), detector.beam_position, CURVATURE_BZ)

@@ -145,7 +145,8 @@ class HybridVertexHead(nn.Module):
             track_features: (B, T, feature_dim) the backbone's features of each track, for a scorer with feature_dim.
 
         Returns:
-            dict (the PV: AMVF's first vertex; with find_secondary and refit_pv, refitted together with the SVs where
+            dict (the PV: AMVF's first vertex, or with plain_fit one fit from the density seed;
+            with find_secondary and refit_pv, refitted together with the SVs where
             the event has one, the SV outputs then from that refit and measured from the refitted PV; with a scorer
             there is no refit, and the SVs' fits use the track errors without its k):
                 vertex_estimate (B, 3), chi_square, fit_is_valid (B,), vertex_covariance (B, 3, 3) (without a scorer: x the calibration's
@@ -202,6 +203,8 @@ class HybridVertexHead(nn.Module):
             raise ValueError("track_features need a scorer")
         # the vertices kept: the first slots, in the order found (the PV: slot 0)
         state, kept, step = self.primary(inputs)
+        if self.primary.plain_fit:
+            state, kept, step = self.primary.plain_first(inputs, state, kept, step)
         secondary = {}
         if self.find_secondary:
             secondary, state = self._find_secondary(inputs, state, kept, step >= 0)

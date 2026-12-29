@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Train PairVertexHead (vertexing/pairvertex.py) on the pairs of tracks of a trained, frozen ParticleHead with FittedLine's lines, with
-B's vertex finder's PV; without --fitted_line, FittedLine is trained first. Run from train/downstream:
+the vertex finder's PV; without --fitted_line, FittedLine is trained first. Run from train/downstream:
 
     python train_pair_vertex.py --particle_head <checkpoint> --feature_cache <folder> --feature_cache_val <folder> \\
         --codes_root <data with particle codes> --detector <detector file> --out_dir <folder>
@@ -77,7 +77,8 @@ def main(args):
         "width", "state_width", "n_networks")}}
     torch.manual_seed(args.seed)
     pair_head = PairVertexHead(conventional.vertex_fit, **pair_settings).to(args.device)
-    finder = {"min_pt": args.finder_min_pt, "max_d0": args.finder_max_d0, "error_scale": args.finder_error_scale}
+    finder = {"min_pt": args.finder_min_pt, "max_d0": args.finder_max_d0, "error_scale": args.finder_error_scale,
+              "plain_fit": True}
     find_pv = vertex_finder(args.detector, **finder, device=args.device)
 
     def pairs(some):

@@ -74,6 +74,9 @@ class PrimaryVertices(nn.Module):
             tracks_max_significance) of fallback_preselection (keeping a vertex as ACTS does). Off with hard_cuts.
         average_fallback: an event with input tracks and still no vertex gets the average of its tracks (beam_average),
             also with a single one (average_vertices); off (ACTS): it has no vertex.
+        plain_fit: the PV is one fit from the density seed, always kept (plain_first); off (ACTS): the finder's first
+            vertex.
+        plain_fit_min_distance: cm in z; the finder's vertices farther than this from that PV follow it, the others go.
         beam_spot: each vertex's prior is the beam spot, centred on the beam line at z = beam_spot_z (cm), with widths
             beam_spot_sigma_xy and beam_spot_sigma_z (cm); off (ACTS): the density seed, with VertexFit's initial_variance.
     """
@@ -90,6 +93,8 @@ class PrimaryVertices(nn.Module):
         pv_fallback: bool = True,
         fallback_preselection: tuple = ((0.3, 7.0), (1.0, 10.0)),
         average_fallback: bool = False,
+        plain_fit: bool = False,
+        plain_fit_min_distance: float = 1.0,
         beam_spot: bool = False,
         beam_spot_sigma_xy: float = 0.01,
         beam_spot_z: float = 0.0,
@@ -100,6 +105,8 @@ class PrimaryVertices(nn.Module):
             raise ValueError("max_vertices must be at least 1")
         if beam_spot_sigma_xy <= 0 or beam_spot_sigma_z <= 0:
             raise ValueError("beam_spot_sigma_xy and beam_spot_sigma_z must be > 0")
+        if plain_fit_min_distance < 0:
+            raise ValueError("plain_fit_min_distance must be >= 0")
         self.vertex_fit = vertex_fit
         self.seed_d0_significance = seed_d0_significance
         self.seed_z0_significance = seed_z0_significance
@@ -110,6 +117,8 @@ class PrimaryVertices(nn.Module):
         self.max_vertices = max_vertices
         self.pv_fallback = pv_fallback
         self.average_fallback = average_fallback
+        self.plain_fit = plain_fit
+        self.plain_fit_min_distance = plain_fit_min_distance
         self.beam_spot = beam_spot
         self.beam_spot_sigma_xy = beam_spot_sigma_xy
         self.beam_spot_z = beam_spot_z
@@ -133,14 +142,15 @@ class PrimaryVertices(nn.Module):
     def single_vertex(self, tracks):
         """
         The training fit: one vertex per event from the density seed, with the finder's memberships but without its
-        search: the vertex state (B, 1) and which events have a seed (B,). tracks as forward's, with pv_score.
+        search: the vertex state (B, 1) and which events have a seed (B,). tracks as forward's.
         """
+        pv_score = tracks.get("pv_score", torch.ones_like(tracks["weight"]))
         with torch.no_grad():
-            z = self.seed_z(tracks, tracks["weight"] * tracks["pv_score"])
+            z = self.seed_z(tracks, tracks["weight"] * pv_score)
         seed, prior, prior_variance = self._seed_and_prior(tracks, z)
         links = self._links(seed, tracks, (self.tracks_max_z_interval, self.tracks_max_significance))[0]
         return self.vertex_fit.fit_once(seed.unsqueeze(1), links.unsqueeze(1), tracks, prior=prior.unsqueeze(1),
-                                        prior_variance=prior_variance, score=tracks["pv_score"].unsqueeze(1)
+                                        prior_variance=prior_variance, score=pv_score.unsqueeze(1)
                                         ), torch.isfinite(z)
 
     def forward(self, tracks):
@@ -172,6 +182,23 @@ class PrimaryVertices(nn.Module):
             kept = kept.index_put(found, again_kept[use])
             step = step.index_put(found, step.new_tensor(k + 1))
         return state, kept, step
+
+    def plain_first(self, tracks, state, kept, step):
+        """
+        forward's result with single_vertex's fit as the PV (step 0), and after it the finder's vertices farther than
+        plain_fit_min_distance from it, max_vertices in all. Events without that fit (no seed, no track at it) keep the
+        finder's.
+        """
+        plain, seeded = self.single_vertex(tracks)
+        fitted = seeded & (plain["links"][:, 0] > 0.5).any(dim=1) & torch.isfinite(plain["position"][:, 0]).all(dim=1)
+        fitted = fitted & torch.isfinite(plain["covariance"][:, 0]).all(dim=(-2, -1))
+        plain = {**plain, "weight": plain["weight"].masked_fill(~fitted[:, None, None], 0.0)}
+        near = (state["position"][..., 2] - plain["position"][..., 2]).abs() <= self.plain_fit_min_distance
+        kept = torch.cat([fitted.unsqueeze(1), kept & ~(near & fitted.unsqueeze(1))], dim=1)
+        order = (~kept).to(torch.int8).argsort(dim=1, stable=True)[:, :self.max_vertices]
+        rows = torch.arange(len(order), device=order.device).unsqueeze(1)
+        state = {key: torch.cat([plain[key], value], dim=1)[rows, order] for key, value in state.items()}
+        return state, kept[rows, order], step.masked_fill(fitted, 0)
 
     @staticmethod
     def beam_average(tracks):

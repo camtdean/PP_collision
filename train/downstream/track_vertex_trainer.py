@@ -131,14 +131,20 @@ def stored_tracks(events, fitted_line, beam, chunk=50_000):
     return [({key: value[b] for key, value in split.items()}, e["own"], e["truth"]) for b, e in enumerate(events)]
 
 
+def _padded(values, fill=0):
+    """Tensors (T, ...) of a batch's events as one (B, T, ...), the shorter ones and an empty T = 1 filled with fill."""
+    padded = pad_sequence(values, batch_first=True, padding_value=fill)
+    return padded if padded.shape[1] else padded.new_full((len(values), 1, *padded.shape[2:]), fill)
+
+
 def tracks_loader(stored, beam, batch_size, seed=None):
     """Batches (Tracks, own (B, T) (-1: none), truths) of stored_tracks' events, padded with tracks of P(real) 0; shuffled by seed
     (None: in order)."""
     def collate(items):
         fields, own, truths = zip(*items, strict=True)
-        padded = {key: pad_sequence([f[key] for f in fields], batch_first=True) for key in fields[0]}
+        padded = {key: _padded([f[key] for f in fields]) for key in fields[0]}
         return (Tracks(beam=tuple(map(float, beam)), bz=CURVATURE_BZ, source="particle head", **padded),
-                pad_sequence(own, batch_first=True, padding_value=-1), list(truths))
+                _padded(own, -1), list(truths))
     return DataLoader(stored, batch_size, shuffle=seed is not None, collate_fn=collate,
                       generator=None if seed is None else torch.Generator().manual_seed(seed))
 
@@ -180,15 +186,18 @@ def vertex_validation(head, batches):
                     "val_fakes_per_real": share(record["n_fake"].sum(), record["n_real"].sum())}
 
 
-def vertex_finder(detector_file, min_pt=None, max_d0=None, error_scale=None, find_secondary=False, device="cpu"):
+def vertex_finder(detector_file, min_pt=None, max_d0=None, error_scale=None, find_secondary=False, plain_fit=True,
+                  device="cpu"):
     """
-    B's vertex finder (HybridVertexHead, nothing trained) of a detector file as a function of Tracks -> its outputs, in the field the
-    tracks were made with. min_pt: GeV at the file's field, applied as the same cut in radius; max_d0: cm; error_scale:
-    factor on the tracks' errors (track_error_scale); None: the file's.
+    The vertex finder (HybridVertexHead, nothing trained) of a detector file as a function of Tracks -> its outputs, in
+    the field the tracks were made with. min_pt: GeV at the file's field, applied as the same cut in radius; max_d0: cm;
+    error_scale: factor on the tracks' errors (track_error_scale); None: the file's. plain_fit: the PV is one fit from
+    the density seed (PrimaryVertices); False: B's finder.
     """
     cuts = {key: value for key, value in (
         ("noise_pt_threshold", min_pt), ("valid_radius", max_d0), ("track_error_scale", error_scale)) if value is not None}
-    head = load_head(detector_file, field_map=None, find_secondary=find_secondary, **cuts).to(device)
+    head = load_head(detector_file, field_map=None, find_secondary=find_secondary, plain_fit=plain_fit, **cuts)
+    head = head.to(device)
     pt_per_tesla = head.tracks.noise_pt_threshold / abs(head.tracks.detector.Bz)
 
     def find(tracks):
