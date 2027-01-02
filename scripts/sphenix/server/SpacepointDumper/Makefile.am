@@ -27,7 +27,8 @@ libspacepointdumper_la_LIBADD = \
   -lphg4hit \
   -ltrack_io \
   -lglobalvertex_io \
-  -lEG
+  -lEG \
+  $(TPCTRACKRECO_IO)
 
 BUILT_SOURCES = testexternals.cc
 

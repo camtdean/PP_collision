@@ -8,7 +8,7 @@ truth that release lacks:
         --split pretrain|test [--min_track_points 5] [--min_event_points 20] [--keep_unmatched]
 
 Writes under --out, per event (TPCpp-10M's cuts: clusters of truth tracks with fewer than --min_track_points dropped,
-events with fewer than --min_event_points rejected):
+events with fewer than --min_event_points rejected; clusters with a NaN position dropped):
 - features_<split>      (n, 4) float32  E (cluster ADC), x, y, z (cm)
 - seg_target_<split>    (n,)   int64    truth track id (Geant4: primaries > 0, secondaries < 0; 0: no truth match,
                                           with --keep_unmatched)
@@ -42,12 +42,13 @@ def events(paths):
 
 def select(ev, min_track_points, keep_unmatched):
     """The event's kept clusters: matched clusters on truth tracks with >= min_track_points clusters (and unmatched
-    ones with keep_unmatched)."""
+    ones with keep_unmatched), of those with a position (sPHENIX's geometry gives a few NaN)."""
     ids = ev["track_id"]
-    matched = ids != 0
+    placed = np.isfinite([ev["x"], ev["y"], ev["z"]]).all(axis=0)
+    matched = placed & (ids != 0)
     unique, counts = np.unique(ids[matched], return_counts=True)
     long_enough = np.isin(ids, unique[counts >= min_track_points])
-    return long_enough | (keep_unmatched & ~matched)
+    return placed & (long_enough | (keep_unmatched & (ids == 0)))
 
 
 def main():

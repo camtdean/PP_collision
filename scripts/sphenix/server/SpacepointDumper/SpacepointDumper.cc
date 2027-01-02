@@ -13,6 +13,12 @@
 #include <trackbase/TrkrCluster.h>
 #include <trackbase/TrkrClusterContainer.h>
 #include <trackbase/TrkrDefs.h>
+#if __has_include(<tpctrackreco/Tpc_PolyTrackVertexContainer.h>)
+#include <tpctrackreco/Tpc_PolyTrack.h>
+#include <tpctrackreco/Tpc_PolyTrackContainer.h>
+#include <tpctrackreco/Tpc_PolyTrackVertexContainer.h>
+#define HAS_POLY_TRACKS
+#endif
 
 #include <TDatabasePDG.h>
 #include <TFile.h>
@@ -66,6 +72,20 @@ int SpacepointDumper::InitRun(PHCompositeNode * /*topNode*/)
   m_tree->Branch("reco_z", &m_reco_z);
   m_tree->Branch("reco_ntracks", &m_reco_ntracks);
   m_tree->Branch("reco_cov", &m_reco_cov);  // per vertex xx xy yy xz yz zz
+  m_tree->Branch("tpc_reco_x", &m_tpc_x);
+  m_tree->Branch("tpc_reco_y", &m_tpc_y);
+  m_tree->Branch("tpc_reco_z", &m_tpc_z);
+  m_tree->Branch("tpc_reco_ntracks", &m_tpc_ntracks);
+  m_tree->Branch("tpc_track_x", &m_trk_x);
+  m_tree->Branch("tpc_track_y", &m_trk_y);
+  m_tree->Branch("tpc_track_z", &m_trk_z);
+  m_tree->Branch("tpc_track_px", &m_trk_px);
+  m_tree->Branch("tpc_track_py", &m_trk_py);
+  m_tree->Branch("tpc_track_pz", &m_trk_pz);
+  m_tree->Branch("tpc_track_charge", &m_trk_charge);
+  m_tree->Branch("tpc_track_chi2", &m_trk_chi2);
+  m_tree->Branch("tpc_track_ndf", &m_trk_ndf);
+  m_tree->Branch("tpc_track_nclusters", &m_trk_nclusters);
   m_tree->Branch("adc", &m_adc);
   m_tree->Branch("x", &m_x);
   m_tree->Branch("y", &m_y);
@@ -87,12 +107,13 @@ int SpacepointDumper::InitRun(PHCompositeNode * /*topNode*/)
 
 void SpacepointDumper::clear()
 {
-  for (auto *v : {&m_reco_x, &m_reco_y, &m_reco_z, &m_reco_cov, &m_adc, &m_x, &m_y, &m_z, &m_px, &m_py, &m_pz, &m_e,
-                  &m_vtx_x, &m_vtx_y, &m_vtx_z, &m_charge})
+  for (auto *v : {&m_reco_x, &m_reco_y, &m_reco_z, &m_reco_cov, &m_tpc_x, &m_tpc_y, &m_tpc_z, &m_trk_x, &m_trk_y, &m_trk_z,
+                  &m_trk_px, &m_trk_py, &m_trk_pz, &m_trk_charge, &m_trk_chi2, &m_trk_ndf, &m_adc, &m_x, &m_y, &m_z,
+                  &m_px, &m_py, &m_pz, &m_e, &m_vtx_x, &m_vtx_y, &m_vtx_z, &m_charge})
   {
     v->clear();
   }
-  for (auto *v : {&m_reco_ntracks, &m_layer, &m_track_id, &m_parent_id, &m_pid})
+  for (auto *v : {&m_reco_ntracks, &m_tpc_ntracks, &m_trk_nclusters, &m_layer, &m_track_id, &m_parent_id, &m_pid})
   {
     v->clear();
   }
@@ -120,25 +141,6 @@ int SpacepointDumper::process_event(PHCompositeNode *topNode)
   m_truth_pv[0] = pv ? pv->get_x() : NAN;
   m_truth_pv[1] = pv ? pv->get_y() : NAN;
   m_truth_pv[2] = pv ? pv->get_z() : NAN;
-
-  if (auto *vertices = findNode::getClass<SvtxVertexMap>(topNode, m_vertex_map_name))
-  {
-    for (auto iter = vertices->begin(); iter != vertices->end(); ++iter)
-    {
-      const SvtxVertex *vertex = iter->second;
-      m_reco_x.push_back(vertex->get_x());
-      m_reco_y.push_back(vertex->get_y());
-      m_reco_z.push_back(vertex->get_z());
-      m_reco_ntracks.push_back(vertex->size_tracks());
-      for (unsigned int i = 0; i < 3; ++i)
-      {
-        for (unsigned int j = 0; j <= i; ++j)
-        {
-          m_reco_cov.push_back(vertex->get_error(i, j));
-        }
-      }
-    }
-  }
 
   for (const auto &hitsetkey : clusters->getHitSetKeys(TrkrDefs::TrkrId::tpcId))
   {
@@ -170,12 +172,85 @@ int SpacepointDumper::process_event(PHCompositeNode *topNode)
     }
   }
 
+  m_has_clusters = true;
+  return Fun4AllReturnCodes::EVENT_OK;
+}
+
+void SpacepointDumper::add_tpc_vertices([[maybe_unused]] PHCompositeNode *topNode)
+{
+#ifdef HAS_POLY_TRACKS
+  const auto *vertices = findNode::getClass<Tpc_PolyTrackVertexContainer>(topNode, "TPC_POLYTRACKVERTICES");
+  for (unsigned int i = 0; vertices && i < vertices->get_collision_vertex_count(); ++i)
+  {
+    m_tpc_x.push_back(vertices->get_collision_x(i));
+    m_tpc_y.push_back(vertices->get_collision_y(i));
+    m_tpc_z.push_back(vertices->get_collision_z(i));
+    m_tpc_ntracks.push_back(vertices->get_collision_ntracks(i));
+  }
+#endif
+}
+
+void SpacepointDumper::add_tpc_tracks([[maybe_unused]] PHCompositeNode *topNode)
+{
+#ifdef HAS_POLY_TRACKS
+  const auto *tracks = findNode::getClass<Tpc_PolyTrackContainer>(topNode, "TPC_POLYTRACKS");
+  for (unsigned int i = 0; tracks && i < tracks->size(); ++i)
+  {
+    const Tpc_PolyTrack *track = tracks->get_track(i);
+    if (!track || track->get_fit_status() <= 0)
+    {
+      continue;
+    }
+    m_trk_x.push_back(track->get_x());
+    m_trk_y.push_back(track->get_y());
+    m_trk_z.push_back(track->get_z());
+    m_trk_px.push_back(track->get_px());
+    m_trk_py.push_back(track->get_py());
+    m_trk_pz.push_back(track->get_pz());
+    m_trk_charge.push_back(track->get_charge());
+    m_trk_chi2.push_back(track->get_chi2());
+    m_trk_ndf.push_back(track->get_ndf());
+    m_trk_nclusters.push_back(track->get_nclusters());
+  }
+#endif
+}
+
+int SpacepointDumper::ResetEvent(PHCompositeNode *topNode)
+{
+  if (!m_has_clusters)
+  {
+    return Fun4AllReturnCodes::EVENT_OK;
+  }
+  m_has_clusters = false;
+
+  if (auto *vertices = findNode::getClass<SvtxVertexMap>(topNode, m_vertex_map_name))
+  {
+    for (auto iter = vertices->begin(); iter != vertices->end(); ++iter)
+    {
+      const SvtxVertex *vertex = iter->second;
+      m_reco_x.push_back(vertex->get_x());
+      m_reco_y.push_back(vertex->get_y());
+      m_reco_z.push_back(vertex->get_z());
+      m_reco_ntracks.push_back(vertex->size_tracks());
+      for (unsigned int i = 0; i < 3; ++i)
+      {
+        for (unsigned int j = 0; j <= i; ++j)
+        {
+          m_reco_cov.push_back(vertex->get_error(i, j));
+        }
+      }
+    }
+  }
+
+  add_tpc_vertices(topNode);
+  add_tpc_tracks(topNode);
+
   m_tree->Fill();
   ++m_event;
   if (m_print_every > 0 && m_event % m_print_every == 0)
   {
     std::cout << Name() << ": " << m_event << " events, last with " << m_adc.size() << " TPC clusters, "
-              << m_reco_x.size() << " reconstructed vertices" << std::endl;
+              << m_reco_x.size() << " reconstructed vertices, " << m_tpc_x.size() << " TPC-only" << std::endl;
   }
   return Fun4AllReturnCodes::EVENT_OK;
 }
