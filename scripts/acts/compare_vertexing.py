@@ -464,8 +464,9 @@ def fit_crystal_ball(residual, limit):
 
 def spread_panel(ax, heads, styles, panel):
     """Distribution of the PV residual, in PVs per bin (the mean of the trainings); none beyond the range is drawn.
-    The legend has the median |residual| of the PVs found, drawn or not, and in x, y and z the sigma of the crystal ball
-    fit to those within PV_PANELS' range (which can be wider than the drawn one), unless it has no clear peak."""
+    The legend has the share of the true PVs found, the median |residual| of those, drawn or not, and in x, y and z the
+    sigma of the crystal ball fit to those within PV_PANELS' range (which can be wider than the drawn one), unless it
+    has no clear peak."""
     name, axis, fit_limit = panel
     limit = SPREAD_LIMITS.get(name, fit_limit)
     edges, rows = np.linspace(0 if axis is None else -limit, limit, 51), []
@@ -474,7 +475,8 @@ def spread_panel(ax, heads, styles, panel):
         median = np.nanmedian(np.abs(residual))
         found = residual[np.isfinite(residual)]
         counts = np.histogram(found, bins=edges)[0] / seed_count(record)
-        rows.append([line_swatch(styles[head]), styles[head]["label"], f"{median:.3f}"])
+        rows.append([line_swatch(styles[head]), styles[head]["label"],
+                     f"{100 * len(found) / len(residual):.1f}%", f"{median:.3f}"])
         if axis is not None:
             fit = fit_crystal_ball(found, fit_limit)
             rows[-1].append(f"{fit[1]:.3f}" if fit and fit[2] >= MIN_ALPHA else "no fit" if fit is None else "no peak")
@@ -484,7 +486,7 @@ def spread_panel(ax, heads, styles, panel):
     ax.set_ylim(0, (1.1 + 0.14 * len(heads)) * ax.dataLim.ymax)          # room for the legend above the peak
     plain_axes(ax, "3D residual (cm)" if axis is None else f"reco - true in {name} (cm)",
                f"PVs per {edges[1] - edges[0]:.2g} cm", name)
-    legend_table(ax, ["", "", "median |residual| (cm)", *(["\u03c3 (cm)"] if axis is not None else [])], rows,
+    legend_table(ax, ["", "", "found", "median |residual| (cm)", *(["\u03c3 (cm)"] if axis is not None else [])], rows,
                  "upper right")
 
 
@@ -590,11 +592,11 @@ def compare_records(args):
     out_dir, label = args.out or ".", f" {args.label}" if args.label else ""
     os.makedirs(out_dir, exist_ok=True)
     path = os.path.join(out_dir, args.name.replace(" ", "_") + "_{}.png")
-    for kind, panel, title in (("pv_within", within_panel, "Primary vertices found within a distance"),
-                               ("pv_residuals", spread_panel, "Primary vertex residuals")):
+    for kind, panel, title, width in (("pv_within", within_panel, "Primary vertices found within a distance", 11),
+                                      ("pv_residuals", spread_panel, "Primary vertex residuals", 14)):
         record_figure(path.format(kind), f"{title}{label} ({len(events[first]):,} PVs)",
                       lambda axes, panel=panel: pv_panels(axes, panel, everyone, styles, args.beam_line), args.note,
-                      nrows=2, ncols=2)
+                      size=(width, 8.5), nrows=2, ncols=2)
     decays = {name: r for name, r in everyone.items() if len(r.get("lowest_pt", ()))}
     if decays:
         check_decays(decays)
